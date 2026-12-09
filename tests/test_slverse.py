@@ -3493,3 +3493,33 @@ class SlverseCaptionMaskTest(unittest.TestCase):
         self.assertIsNone(self.slverse.detect_caption_mask("https://example/v.mp4", 0, 5, (1, 2, 3, 4), cfg))
         self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 0, 5, None, cfg))
         self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 5, 5, (1, 2, 3, 4), cfg))
+
+
+class SlverseBookNameLanguageTest(unittest.TestCase):
+    """book_name_language: draw the book name in one chosen language,
+    whatever language it was typed in."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def state(self):
+        return {"_book_metadata": {"VT": {"editionData": {"books": {"20": {"standardName": "Châm-ngôn"}}}}}}
+
+    def test_empty_setting_keeps_the_typed_name(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG)
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, self.state()), "Proverbs")
+
+    def test_named_language_wins(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, book_name_language="vt")
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, self.state()), "Châm-ngôn")
+
+    def test_missing_book_or_language_falls_back(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, book_name_language="VT")
+        self.assertEqual(self.slverse.book_display_name(19, "Psalms", cfg, self.state()), "Psalms")
+        self.assertEqual(self.slverse.book_display_name(None, "Psalms", cfg, self.state()), "Psalms")
+        state = {"_book_metadata": {"VT": {}}}
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, state), "Proverbs")
+
+    def test_setting_is_recorded_for_rebuild(self) -> None:
+        self.assertIn("book_name_language", self.slverse.PROVENANCE_SETTING_KEYS)

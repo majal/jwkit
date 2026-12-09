@@ -129,6 +129,7 @@ DEFAULT_CONFIG = {
     "font_path": "",  # full manual override (skips font_family entirely, same file used for main text + delogo sizing)
     "font_family": "noto-sans-display",  # noto-sans-display, inter, google-sans-flex - see FONT_FAMILIES
     "api_language": "E",  # Priority-ordered language codes for book names (e.g. "VT,E" for Vietnamese then English)
+    "book_name_language": "",  # language of the book name drawn in the new reference (e.g. "VT"); empty = the language you typed the name in
     "bible_book_path_overrides": "",  # MEPS_CODE=jw.org-url-path manual escape hatch, e.g. "VT=thu-vien/kinh-thanh/nwt/cac-sach" - normally unnecessary, since the localized Study Bible 'Books' page path is auto-discovered per language (from a data-bible_data_api attribute jw.org's own homepage embeds per locale) and cached in state.json. Only add an entry here if a language you set in api_language fails to resolve despite having a real Study Bible edition; find the path by opening that language's own jw.org Study Bible 'Books' page and copying everything after the locale segment (e.g. jw.org/vi/thu-vien/kinh-thanh/nwt/cac-sach/ -> thu-vien/kinh-thanh/nwt/cac-sach).
     "ffmpeg_binary": "",  # override auto-detection, e.g. /opt/homebrew/opt/ffmpeg-full/bin/ffmpeg-full
     "ffprobe_binary": "",
@@ -251,6 +252,7 @@ CONFIG_HELP = {
     "font_weight_main": "Google Fonts weight for the drawn verse-reference label",
     "font_weight_estimator": "Google Fonts weight used only to size the delogo box",
     "api_language": "Priority-ordered language codes for book names (e.g. VT,E for Vietnamese then English)",
+    "book_name_language": "Language of the book name drawn in the new reference, e.g. VT (empty = the language you typed it in)",
     "bible_book_path_overrides": "MEPS-code=jw.org-url-path manual escape hatch - normally unnecessary, the path is auto-discovered per language",
     "ffmpeg_binary": "Override ffmpeg binary auto-detection",
     "ffprobe_binary": "Override ffprobe binary auto-detection",
@@ -3006,6 +3008,24 @@ BOOK_NAME_FIELDS = (
 )
 
 
+def book_display_name(book_num, fallback, config, state=None):
+    """The book's name in book_name_language (e.g. VT), so "Proverbs 2:11"
+    is drawn as "Châm-ngôn 2:11" whatever language the name was typed in.
+    Empty setting, an unknown book, or no data for that language: `fallback`
+    (the name as resolve_book matched it)."""
+    language = str(config.get("book_name_language", "") or "").strip().upper()
+    if not language or not book_num:
+        return fallback
+    metadata = state.get("_book_metadata", {}).get(language) if state is not None else None
+    if metadata is None:
+        metadata = get_bible_metadata(language, state, config)
+        if metadata is not None and state is not None:
+            state.setdefault("_book_metadata", {})[language] = metadata
+    b_data = (metadata or {}).get("editionData", {}).get("books", {}).get(str(book_num))
+    if not b_data:
+        return fallback
+    return b_data.get("standardName") or b_data.get("standardSingularBookName") or b_data.get("bookDisplayTitle") or fallback
+
 def resolve_book(book_name, lang="E", state=None, config=None):
     """Book names/numbers are static, so the study-bible metadata (one
     network call per language) is cached in state.json instead of being
@@ -3872,7 +3892,7 @@ PROVENANCE_SETTING_KEYS = (
     "delogo_width_pad", "delogo_height_pad", "delogo_mask_grow", "default_target_lang", "sign_lang_ref_language",
     "show_source_lang_label", "fade_in_chapter_open", "overlay_x", "overlay_y", "overlay_fontsize", "overlay_alpha",
     "overlay_source_label_alpha", "font_family", "font_weight_main", "font_weight_estimator",
-    "api_language", "trim_end_transition", "trim_mid_transitions", "min_transition_duration",
+    "api_language", "book_name_language", "trim_end_transition", "trim_mid_transitions", "min_transition_duration",
     "verse_end", "verse_end_search", "verse_label_crop",
 )
 
@@ -4112,7 +4132,7 @@ def cmd_extract(args, config):
         print(f"Could not resolve book number for {book_name}. Try the book number directly (e.g., '66 13:1, 2').")
         return
 
-    book_name = standard_book_name or book_name
+    book_name = book_display_name(book_num, standard_book_name or book_name, config, state)
 
     if not args.write and len(langs) > 1 and not any_mode:
         print(f"Preview mode only plays one language at a time (got {', '.join(langs)}).")
