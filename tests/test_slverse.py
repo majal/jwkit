@@ -3717,3 +3717,15 @@ class SlverseScreenWordsTest(unittest.TestCase):
         self.assertIn("replace_words", self.slverse.BOOLEAN_CONFIG_KEYS)
         self.assertIn("replace_words", self.slverse.PROVENANCE_SETTING_KEYS)
         self.assertEqual(self.slverse.jw_code_for_locale("es"), "S")
+
+    def test_overlay_follows_each_grey_step(self) -> None:
+        sv = load_script_module("slverse")
+        sv.resolve_font_paths = lambda config: (None, None)
+        sv.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+        cfg = dict(sv.DEFAULT_CONFIG, default_target_lang="FSL")
+        word = {"replacement": "Phê-rết", "box": (1110, 90, 100, 40), "text_box": (1120, 98, 80, 30), "start": -1.0, "end": 7.0,
+                "mask": "/tmp/p.pgm", "text": "Pérez", "colors": [(-1.0, 1.5, "0x989898"), (1.5, 3.0, "0xEDEDED"), (3.0, 7.0, "0x989898")]}
+        overlay = sv.build_overlay_filter("BVL", "Ma-thi-ơ", 1, [(3, 0.0, 6.0)], cfg, show_box=False, detected_caption_box=(100, 57, 200, 26), screen_words=[word])
+        self.assertEqual(overlay.count("drawtext=text='Phê-rết'"), 3)
+        self.assertIn("fontcolor=0xEDEDED", overlay)
+        self.assertIn("between(t\\,1.500\\,3.000)", overlay)

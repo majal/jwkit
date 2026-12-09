@@ -1819,10 +1819,12 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             height_em, above_em = text_extent_em(word["text"], main_font)
             size = max(12, min(96, round(wh / height_em)))
             baseline = wy + round(above_em * size)
-            filters.append(
-                f"drawtext=text='{esc(word['replacement'])}'{font_arg}:fontcolor={word.get('color', 'white')}:fontsize={size}"
-                f":x={wx}:y='{baseline}-max_glyph_a':enable='between(t\\,{word['start']:.3f}\\,{word['end']:.3f})'"
-            )
+            # One drawtext per grey step: the name being signed is white.
+            for step_start, step_end, color in word.get("colors") or [(word["start"], word["end"], word.get("color", "white"))]:
+                filters.append(
+                    f"drawtext=text='{esc(word['replacement'])}'{font_arg}:fontcolor={color}:fontsize={size}"
+                    f":x={wx}:y='{baseline}-max_glyph_a':enable='between(t\\,{step_start:.3f}\\,{step_end:.3f})'"
+                )
 
     if show_label:
         # A dedicated line-height, not `h`: `h` is the caption's tight glyph
@@ -2585,10 +2587,47 @@ def tesseract_language(iso):
     wanted = words_lib.TESSERACT_LANGS.get((iso or "").lower())
     return wanted if wanted in _TESSERACT_LANGS else "eng"
 
-def _glyph_image(source, timestamp, blank_boxes, out_path):
-    """One frame as a black-on-white picture of its near-white text only
-    (what tesseract reads best), with `blank_boxes` painted out."""
-    keep = "lte(abs(cb(X\\,Y)-128)\\,18)*lte(abs(cr(X\\,Y)-128)\\,18)*gte(lum(X\\,Y)\\,150)"
+def _text_floor(source, timestamp, box):
+    """Brightness from which a low-colour pixel counts as text: the backdrop
+    beside the caption plus a margin, so grey names count as well as white
+    ones (a list shows the name being signed white, the others grey)."""
+    x, y, w, h = box
+    crop = (max(0, x - 20), max(0, y - 20), w + 40, h + 40)
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={crop[2]}:{crop[3]}:{crop[0]}:{crop[1]},format=gray", "-f", "rawvideo", "pipe:1"]
+    try:
+        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+    except Exception:
+        raw = b""
+    if not raw:
+        return 110
+    backdrop = sorted(raw)[len(raw) // 2]
+    return max(90, min(150, backdrop + 40))
+
+def _text_pixels(raw, width, height, floor):
+    """1 for every low-colour pixel at least `floor` bright (text, white or
+    grey), else 0. None if the crop is short."""
+    if len(raw) != width * height * 3:
+        return None
+    out = bytearray(width * height)
+    for pixel in range(width * height):
+        r, g, b = raw[pixel * 3:pixel * 3 + 3]
+        high = max(r, g, b)
+        out[pixel] = 1 if high >= floor and high - min(r, g, b) <= 35 else 0
+    return out
+
+def _crop_rgb(source, timestamp, box):
+    x, y, w, h = box
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={w}:{h}:{x}:{y},format=rgb24", "-f", "rawvideo", "pipe:1"]
+    try:
+        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+    except Exception:
+        return None
+    return raw if len(raw) == w * h * 3 else None
+
+def _glyph_image(source, timestamp, blank_boxes, out_path, floor=150):
+    """One frame as a black-on-white picture of its low-colour text only
+    (white and grey; what tesseract reads best), with `blank_boxes` painted out."""
+    keep = f"lte(abs(cb(X\\,Y)-128)\\,18)*lte(abs(cr(X\\,Y)-128)\\,18)*gte(lum(X\\,Y)\\,{floor})"
     chain = [f"format=yuv444p,geq=lum='if({keep}\\,0\\,255)':cb=128:cr=128,format=gray"]
     chain += [f"drawbox=x={x}:y={y}:w={w}:h={h}:color=white:t=fill" for x, y, w, h in blank_boxes]
     cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", ",".join(chain), str(out_path)]
@@ -2598,39 +2637,32 @@ def _glyph_image(source, timestamp, blank_boxes, out_path):
     except Exception:
         return False
 
-def _glyph_count(source, timestamp, box):
-    """Near-white pixels inside `box` at `timestamp` (None on error)."""
-    x, y, w, h = box
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={w}:{h}:{x}:{y},format=rgb24", "-f", "rawvideo", "pipe:1"]
-    try:
-        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
-    except Exception:
-        return None
-    pixels = _glyph_pixels(raw, w, h)
-    return sum(pixels) if pixels is not None else None
-
-def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config):
+def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config, floor=150):
     """Words shown as text in the picture between start_time and end_time
     (seconds in `source`), outside `blank_boxes` (the caption, the letter
     line). A frame every WORD_SAMPLE_STEP s is turned into black-on-white
-    text and read by tesseract; readings of the same place and text are one
-    word, whose first and last frame are then found by halving the gap.
-    Returns [{"text", "box", "start", "end", "mask", "color"}] in source
-    seconds; `mask` is a removelogo PGM of the word's own letters."""
+    text (white or grey, from `floor` up) and read by tesseract; readings of
+    the same place and text are one word. Its first and last frame are found
+    by halving the gap (a word already showing when the clip starts, or still
+    showing when it ends, covers the whole edge), and so are the moments its
+    letters change grey (the name being signed is white, the others grey).
+    Returns [{"text", "box", "text_box", "start", "end", "mask", "colors"}]
+    in source seconds; `colors` is [(start, end, "0xRRGGBB")] and `mask` a
+    removelogo PGM of the word's own letters."""
     if shutil.which("tesseract") is None or end_time <= start_time or str(source).lower().startswith(("http://", "https://")):
         return []
     frame_size = probe_video_size(source)
     if not frame_size:
         return []
     frame_w, frame_h = frame_size
-    first, last = start_time + 0.1, end_time - 0.1
+    first, last = start_time + 0.04, end_time - 0.04
     count = max(2, int((last - first) / WORD_SAMPLE_STEP) + 1)
     times = [first + (last - first) * i / (count - 1) for i in range(count)]
     tmp = Path(tempfile.mkdtemp(prefix="slverse-words-"))
 
     def read(index):
         image = tmp / f"f{index}.pgm"
-        if not _glyph_image(source, times[index], blank_boxes, image):
+        if not _glyph_image(source, times[index], blank_boxes, image, floor):
             return []
         try:
             tsv = subprocess.run(["tesseract", str(image), "stdout", "--psm", "11", "-l", tess_lang, "tsv"], capture_output=True, text=True, timeout=60).stdout
@@ -2667,54 +2699,80 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
         x1 = min(frame_w, max(b[0] + b[2] for b in group["boxes"]) + 4)
         y1 = min(frame_h, max(b[1] + b[3] for b in group["boxes"]) + 4)
         box = (x0, y0, x1 - x0, y1 - y0)
-        full = max(1, _glyph_count(source, times[group["seen"][len(group["seen"]) // 2]], box) or 1)
+        bx, by, bw, bh = box
 
-        def present(timestamp):
-            seen = _glyph_count(source, timestamp, box)
-            return seen is not None and seen >= full * 0.5
+        # The word's own letters: low-colour pixels steady over the frames that show it.
+        crops = {i: _crop_rgb(source, times[i], box) for i in group["seen"][:8]}
+        masks = [_text_pixels(raw, bw, bh, floor) for raw in crops.values() if raw]
+        if not masks:
+            continue
+        letters = _steady_glyph_mask(masks, bw * bh) if len(masks) >= 2 else masks[0]
+        letter_count = sum(letters)
+        if letter_count < 10:
+            continue
+
+        def level_at(timestamp, raw=None):
+            # Median brightness of the word's letter pixels (None: no word there).
+            raw = raw if raw is not None else _crop_rgb(source, timestamp, box)
+            if not raw:
+                return None
+            values = sorted(max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(letters) if on)
+            on = sum(1 for i, v in enumerate(letters) if v and max(raw[i * 3:i * 3 + 3]) >= floor)
+            if on < letter_count * 0.5:
+                return None
+            return values[len(values) // 2]
 
         def edge(outside, inside):
             # Halve the gap between a time without the word and one with it.
             for _ in range(5):
                 middle = (outside + inside) / 2
-                if present(middle):
+                if level_at(middle) is not None:
                     inside = middle
                 else:
                     outside = middle
             return inside
 
         first_seen, last_seen = group["seen"][0], group["seen"][-1]
-        word_start = edge(times[first_seen - 1] if first_seen > 0 else start_time, times[first_seen])
-        word_end = edge(times[last_seen + 1] if last_seen + 1 < count else end_time, times[last_seen])
+        if first_seen == 0:
+            word_start = start_time - 1.0  # already showing in the clip's first frames
+        else:
+            word_start = edge(times[first_seen - 1] if first_seen > 0 else start_time, times[first_seen])
+        if last_seen == count - 1:
+            word_end = end_time + 1.0  # still showing in the clip's last frames
+        else:
+            word_end = edge(times[last_seen + 1] if last_seen + 1 < count else end_time, times[last_seen])
 
-        # The word's own letters (steady over the frames that show it) and their grey.
-        sample_times = [times[i] for i in group["seen"]] or [times[first_seen]]
-        masks, grey = [], []
-        bx, by, bw, bh = box
-        for timestamp in sample_times[:6]:
-            cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={bw}:{bh}:{bx}:{by},format=rgb24", "-f", "rawvideo", "pipe:1"]
-            try:
-                raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
-            except Exception:
-                continue
-            pixels = _glyph_pixels(raw, bw, bh)
-            if pixels is None:
-                continue
-            masks.append(pixels)
-            grey += [max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(pixels) if on]
-        if not masks:
+        # Its grey over time: one step per change (white while signed, grey otherwise).
+        seen_levels = [(times[i], level_at(times[i], crops.get(i))) for i in range(first_seen, last_seen + 1)]
+        seen_levels = [(t, v) for t, v in seen_levels if v is not None]
+        if not seen_levels:
             continue
-        letters = _steady_glyph_mask(masks, bw * bh) if len(masks) >= 2 else masks[0]
-        if sum(letters) < 10:
-            continue
-        mask_key = hashlib.sha1(f"w1|{Path(source).resolve()}|{box}|{word_start:.3f}|{grow}".encode()).hexdigest()[:20]
+        steps = [[word_start, seen_levels[0][1]]]
+        previous_time = seen_levels[0][0]
+        for t, v in seen_levels[1:]:
+            current = steps[-1][1]
+            if abs(v - current) > 30:
+                low, high = previous_time, t
+                for _ in range(5):
+                    middle = (low + high) / 2
+                    level = level_at(middle)
+                    if level is not None and abs(level - current) <= abs(level - v):
+                        low = middle
+                    else:
+                        high = middle
+                steps.append([high, v])
+            previous_time = t
+        colors = []
+        for n, (step_start, level) in enumerate(steps):
+            step_end = steps[n + 1][0] if n + 1 < len(steps) else word_end
+            colors.append((step_start, step_end, f"0x{level:02X}{level:02X}{level:02X}"))
+
+        mask_key = hashlib.sha1(f"w2|{Path(source).resolve()}|{box}|{word_start:.3f}|{grow}|{floor}".encode()).hexdigest()[:20]
         mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, box, _grow_mask(letters, bw, bh, grow))
-        level = sorted(grey)[len(grey) // 2] if grey else 255
-        # The letters' own extent: where the new word is drawn, and how big.
         rows = [r for r in range(bh) if any(letters[r * bw:(r + 1) * bw])]
         cols = [c for c in range(bw) if any(letters[r * bw + c] for r in rows)]
         text_box = (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
-        words.append({"text": text, "box": box, "text_box": text_box, "start": word_start, "end": word_end, "mask": mask_path, "color": f"0x{level:02X}{level:02X}{level:02X}"})
+        words.append({"text": text, "box": box, "text_box": text_box, "start": word_start, "end": word_end, "mask": mask_path, "colors": colors})
     return words
 
 def chapter_verse_texts(lang_code, book_num, chapter, state=None, config=None):
@@ -2761,7 +2819,8 @@ def screen_word_replacements(source, start_time, end_time, verse_windows, detect
     if letter_line:
         lx, ly, lw, lh = letter_line
         blank.append((max(0, lx - 30), max(0, ly - 8), lw + 60 + 200, lh + 16))
-    found = find_screen_words(source, start_time, end_time, blank, context["tess_lang"], config)
+    floor = _text_floor(source, start_time + min(0.2, (end_time - start_time) / 2), detected_box)
+    found = find_screen_words(source, start_time, end_time, blank, context["tess_lang"], config, floor)
     if not found:
         return None
     source_texts, target_texts = context["source_texts"], context["target_texts"]
@@ -2772,10 +2831,12 @@ def screen_word_replacements(source, start_time, end_time, verse_windows, detect
         middle = (word["start"] + word["end"]) / 2 - start_time
         verse = next((v for v, ws, we in verse_windows if ws <= middle <= we), verse_windows[-1][0] if verse_windows else None)
         # The team sometimes shows the next verse's words in a verse's last frames.
-        candidates = [v for v in (verse, (verse or 0) + 1) if v in source_texts]
+        candidates = [v for v in (verse, (verse or 0) + 1, (verse or 0) - 1) if v in source_texts]
         best = max(((words_lib.best_match(word["text"], source_texts[v]), v) for v in candidates), key=lambda item: item[0][1], default=((word["text"], 0.0), verse))
-        (text, _), verse = best
+        (text, score), verse = best
         replacement = book.lookup(text, *pair) or book.lookup(word["text"], *pair)
+        if replacement is None and score < 0.5:
+            continue  # not a word of this verse (a shirt, a hand): leave it
         if replacement is None and verse in source_texts and verse in target_texts:
             replacement = words_lib.replacement(text, source_texts[verse], target_texts[verse], source_texts, target_texts)
         label = f"{word['start'] - start_time:.1f}-{word['end'] - start_time:.1f}s"
@@ -2786,7 +2847,8 @@ def screen_word_replacements(source, start_time, end_time, verse_windows, detect
             continue  # already right ("Rubén" -> "Ru-bên" is still a change)
         if not quiet:
             print(f"  {text} ({label}) -> {replacement}")
-        result.append(dict(word, replacement=replacement, start=word["start"] - start_time, end=word["end"] - start_time))
+        colors = [(a - start_time, b - start_time, color) for a, b, color in word.get("colors", [])]
+        result.append(dict(word, replacement=replacement, start=word["start"] - start_time, end=word["end"] - start_time, colors=colors))
     return result or None
 
 def caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=None):
