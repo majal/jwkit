@@ -3402,3 +3402,337 @@ class SlverseProvenanceTest(unittest.TestCase):
         self.assertIn("SOURCE UPDATED  b.mp4", out.getvalue())
         self.assertIn("current  a.mp4", out.getvalue())
         self.assertIn("1 of 2 clip(s) need a rebuild", out.getvalue())
+
+
+class SlverseCaptionMaskTest(unittest.TestCase):
+    """delogo_engine=mask: learn the source caption's letter shape and remove
+    only those pixels (removelogo) instead of blurring the whole box."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+
+    def config(self, **overrides):
+        cfg = dict(self.slverse.DEFAULT_CONFIG)
+        cfg.update(overrides)
+        return cfg
+
+    def test_mask_is_a_valid_engine_and_grow_is_bounded(self) -> None:
+        self.assertIsNone(self.slverse.validate_config_value("delogo_engine", "mask"))
+        self.assertIsNone(self.slverse.validate_config_value("delogo_mask_grow", "0"))
+        self.assertIsNotNone(self.slverse.validate_config_value("delogo_mask_grow", "9"))
+        self.assertIn("delogo_mask_grow", self.slverse.PROVENANCE_SETTING_KEYS)
+
+    def test_glyph_pixels_keep_near_white_only(self) -> None:
+        raw = bytes([255, 255, 255, 72, 72, 72, 255, 160, 120, 150, 150, 150])
+        self.assertEqual(list(self.slverse._glyph_pixels(raw, 4, 1)), [1, 0, 0, 1])
+        self.assertIsNone(self.slverse._glyph_pixels(raw[:-1], 4, 1))
+
+    def test_steady_mask_needs_two_samples_in_a_row(self) -> None:
+        letter, hand_flash = bytearray([1, 0, 0]), bytearray([0, 1, 0])
+        frames = [letter, letter, hand_flash, bytearray(3), None, bytearray([0, 0, 1]), bytearray([0, 0, 1])]
+        # pixel 0: a letter (two in a row); pixel 1: one odd frame; pixel 2: the next verse's letter
+        self.assertEqual(list(self.slverse._steady_glyph_mask(frames, 3)), [1, 0, 1])
+
+    def test_grow_mask_widens_in_every_direction_within_bounds(self) -> None:
+        mask = bytearray(25)
+        mask[12] = 1  # centre of 5x5
+        grown = self.slverse._grow_mask(mask, 5, 5, 1)
+        self.assertEqual(sum(grown), 9)
+        self.assertEqual(sum(self.slverse._grow_mask(mask, 5, 5, 0)), 1)
+        corner = bytearray(25)
+        corner[0] = 1
+        self.assertEqual(sum(self.slverse._grow_mask(corner, 5, 5, 2)), 9)
+
+    def test_write_pgm_mask_places_region_in_full_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.slverse.write_pgm_mask(Path(tmp) / "m.pgm", (4, 3), (1, 1, 2, 1), bytearray([1, 0]))
+            data = path.read_bytes()
+        self.assertTrue(data.startswith(b"P5\n4 3\n255\n"))
+        pixels = data[len(b"P5\n4 3\n255\n"):]
+        self.assertEqual(len(pixels), 12)
+        self.assertEqual([i for i, v in enumerate(pixels) if v], [5])
+        self.assertEqual(pixels[5], 255)
+
+    def test_overlay_uses_removelogo_when_a_mask_is_given(self) -> None:
+        result = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 1.0)], self.config(default_target_lang="FSL"), show_box=False, detected_caption_box=(100, 57, 214, 24), caption_mask="/tmp/m.pgm")
+        self.assertIn("removelogo=f='/tmp/m.pgm'", result)
+        self.assertNotIn("delogo=", result.replace("removelogo=", ""))
+        self.assertEqual(self.slverse.delogo_only(result), "removelogo=f='/tmp/m.pgm'")
+        self.assertNotIn("removelogo", self.slverse.without_delogo(result))
+        self.assertIsNone(self.slverse.delogo_box_from_filter(result))
+
+    def test_preview_keeps_the_visible_box(self) -> None:
+        result = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 1.0)], self.config(default_target_lang="FSL"), show_box=True, detected_caption_box=(100, 57, 214, 24), caption_mask="/tmp/m.pgm")
+        self.assertIn("delogo=", result)
+        self.assertIn(":show=1", result)
+        self.assertNotIn("removelogo", result)
+
+    def test_caption_mask_for_only_runs_for_mask_engine(self) -> None:
+        calls = []
+        self.slverse.detect_caption_mask = lambda *args, **kwargs: calls.append(args) or Path("/tmp/m.pgm")
+        try:
+            cfg = self.config(default_target_lang="FSL")
+            self.assertIsNone(self.slverse.caption_mask_for("a.mp4", 0, 1, (1, 2, 3, 4), "BVL", cfg))
+            self.assertEqual(calls, [])
+            cfg["delogo_engine"] = "mask"
+            self.assertEqual(self.slverse.caption_mask_for("a.mp4", 0, 1, (1, 2, 3, 4), "BVL", cfg), Path("/tmp/m.pgm"))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertIsNone(self.slverse.caption_mask_for("a.mp4", 0, 1, None, "BVL", cfg))
+            self.assertIn("normal delogo blur", out.getvalue())
+        finally:
+            self.slverse = load_script_module("slverse")
+            type(self).slverse = self.slverse
+
+    def test_detect_caption_mask_skips_remote_and_missing_box(self) -> None:
+        cfg = self.config()
+        self.assertIsNone(self.slverse.detect_caption_mask("https://example/v.mp4", 0, 5, (1, 2, 3, 4), cfg))
+        self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 0, 5, None, cfg))
+        self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 5, 5, (1, 2, 3, 4), cfg))
+
+
+class SlverseBookNameLanguageTest(unittest.TestCase):
+    """book_name_language: draw the book name in one chosen language,
+    whatever language it was typed in."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def state(self):
+        return {"_book_metadata": {"VT": {"editionData": {"books": {"20": {"standardName": "Châm-ngôn"}}}}}}
+
+    def test_empty_setting_keeps_the_typed_name(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG)
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, self.state()), "Proverbs")
+
+    def test_named_language_wins(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, book_name_language="vt")
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, self.state()), "Châm-ngôn")
+
+    def test_missing_book_or_language_falls_back(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, book_name_language="VT")
+        self.assertEqual(self.slverse.book_display_name(19, "Psalms", cfg, self.state()), "Psalms")
+        self.assertEqual(self.slverse.book_display_name(None, "Psalms", cfg, self.state()), "Psalms")
+        state = {"_book_metadata": {"VT": {}}}
+        self.assertEqual(self.slverse.book_display_name(20, "Proverbs", cfg, state), "Proverbs")
+
+    def test_setting_is_recorded_for_rebuild(self) -> None:
+        self.assertIn("book_name_language", self.slverse.PROVENANCE_SETTING_KEYS)
+
+
+class SlverseCaptionFadeTest(unittest.TestCase):
+    """caption_fade_detection: follow the source caption's measured fade."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+
+    def evaluate(self, expr, t):
+        # the expression as ffmpeg sees it, evaluated in Python
+        text = expr.replace("\\,", ",")
+        def if_(c, a, b): return a if c else b
+        return eval(text.replace("if(", "if_(").replace("lt(", "(lambda x,y: x<y)(").replace("between(", "(lambda x,a,b: a<=x<=b)("), {"if_": if_, "t": t})
+
+    def test_curve_expression_follows_points(self) -> None:
+        expr = self.slverse.curve_alpha_expr([(1.0, 1.0), (1.5, 0.0), (2.0, 1.0)], "1")
+        self.assertAlmostEqual(self.evaluate(expr, 0.5), 1.0)
+        self.assertAlmostEqual(self.evaluate(expr, 1.25), 0.5)
+        self.assertAlmostEqual(self.evaluate(expr, 1.5), 0.0)
+        self.assertAlmostEqual(self.evaluate(expr, 1.75), 0.5)
+        self.assertAlmostEqual(self.evaluate(expr, 3.0), 1.0)
+
+    def test_thin_curve_keeps_corners_only(self) -> None:
+        points = [(i / 10, max(0.0, 1 - i / 5)) for i in range(11)]  # straight down to 0 at 0.5, then flat
+        self.assertEqual(self.slverse._thin_curve(points), [(0.0, 1.0), (0.5, 0.0), (1.0, 0.0)])
+
+    def test_remap_keeps_curve_through_a_slowdown(self) -> None:
+        fades = [(2.0, 3.0, False, [(2.0, 1.0), (2.5, 0.0), (3.0, 1.0)])]
+        out = self.slverse.remap_fade_outs(fades, [(0.0, 2.0, 1.0), (2.0, 4.0, 2.0)])
+        self.assertEqual(out, [(2.0, 4.0, False, [(2.0, 1.0), (3.0, 0.0), (4.0, 1.0)])])
+        self.assertEqual(self.slverse.remap_fade_outs([(2.0, 3.0, True)], [(0.0, 4.0, 1.0)]), [(2.0, 3.0, True)])
+
+    def test_overlay_uses_measured_curve(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        fades = [(2.0, 3.0, False, [(2.0, 1.0), (2.4, 0.0), (3.0, 1.0)])]
+        overlay = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 5.0)], cfg, show_box=False, fade_outs=fades)
+        self.assertIn("2.400", overlay)
+        plain = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 5.0)], cfg, show_box=False, fade_outs=[fades[0][:3]])
+        self.assertNotIn("2.400", plain)
+
+    def test_measurement_is_skipped_when_off_or_remote(self) -> None:
+        fades = [(2.0, 3.0, False)]
+        off = dict(self.slverse.DEFAULT_CONFIG, caption_fade_detection="false")
+        self.assertEqual(self.slverse.measure_caption_fades("a.mp4", 0, fades, (1, 2, 3, 4), off), fades)
+        on = dict(self.slverse.DEFAULT_CONFIG)
+        self.assertEqual(self.slverse.measure_caption_fades("https://x/v.mp4", 0, fades, (1, 2, 3, 4), on), fades)
+        self.assertEqual(self.slverse.measure_caption_fades("a.mp4", 0, fades, None, on), fades)
+        self.assertIn("caption_fade_detection", self.slverse.PROVENANCE_SETTING_KEYS)
+
+
+class SlverseLetterLineTest(unittest.TestCase):
+    """letter_line: replace the Hebrew letter line in acrostic chapters."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse = load_script_module("slverse")
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (20, 30)
+        self.slverse.ensure_hebrew_font = lambda: Path("/fonts/hebrew.ttf")
+
+    PAGE = ('<h3>א [A-lép]</h3><p><span id="v19119001-1">1</span> a <span id="v19119002">2</span> b'
+            '<h3>&#1489; [Bết]</h3><span id="v19119009">9</span> c')
+
+    def test_parse_headings_from_chapter_page(self) -> None:
+        self.assertEqual(self.slverse.parse_letter_headings(self.PAGE, 19, 119), {1: "א [A-lép]", 9: "ב [Bết]"})
+
+    def test_headings_cover_every_verse_and_are_cached(self) -> None:
+        calls = []
+        self.slverse.bible_data_api_url = lambda lang, state=None, config=None: "https://x/data/"
+        self.slverse.fetch_json = lambda url: calls.append(url) or {"ranges": {"r": {"link": "/vi/page#v1"}}}
+        self.slverse.fetch_text = lambda url: calls.append(url) or self.PAGE
+        state = {}
+        headings = self.slverse.letter_headings_for("VT", 19, 119, state)
+        self.assertEqual(headings[8], "א [A-lép]")
+        self.assertEqual(headings[10], "ב [Bết]")
+        self.assertEqual(calls, ["https://x/data/19119001-19119001", "https://www.jw.org/vi/page"])
+        self.slverse.letter_headings_for("VT", 19, 119, state)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.slverse.letter_headings_for("VT", 19, 23, state), {})
+
+    def test_overlay_draws_new_line_and_moves_label_down(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        overlay = self.slverse.build_overlay_filter("BVL", "Thi-thiên", 119, [(1, 0.0, 4.0)], cfg, show_box=False,
+                                                    detected_caption_box=(100, 57, 200, 26), letter_line=(100, 100, 150, 29),
+                                                    letter_headings={1: "א [A-lép]"})
+        self.assertIn("delogo=x=98:y=98:w=154:h=33", overlay)
+        self.assertIn("text='א':fontfile='/fonts/hebrew.ttf'", overlay)
+        self.assertIn("text='[A-lép]'", overlay)
+        self.assertIn("max_glyph_a", overlay)
+        label_y = int(re.search(r"text='BVL'.*?:y=(\d+)", overlay).group(1))
+        self.assertGreater(label_y, 100)
+
+    def test_no_line_in_video_means_no_new_line(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        overlay = self.slverse.build_overlay_filter("BVL", "Thi-thiên", 119, [(1, 0.0, 4.0)], cfg, show_box=False,
+                                                    detected_caption_box=(100, 57, 200, 26), letter_line=None,
+                                                    letter_headings={1: "א [A-lép]"})
+        self.assertNotIn("A-lép", overlay)
+
+    def test_setting_is_known(self) -> None:
+        self.assertIn("letter_line", self.slverse.BOOLEAN_CONFIG_KEYS)
+        self.assertIn("letter_line", self.slverse.PROVENANCE_SETTING_KEYS)
+        self.assertIn((25, 1), self.slverse.ACROSTIC_CHAPTERS)
+
+
+class SlverseScreenWordsTest(unittest.TestCase):
+    """replace_words: names shown as text in the picture."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+        cls.words = cls.slverse.words_lib
+
+    SOURCE = "Estos son los nombres de los hijos de Israel que entraron en Egipto con Jacob, cada uno con su familia: Rubén, Simeón, Leví y Judá."
+    TARGET = "Đây là tên các con trai của Y-sơ-ra-ên đã đến Ai Cập cùng Gia-cốp, mỗi người với gia đình mình: Ru-bên, Si-mê-ôn, Lê-vi và Giu-đa."
+
+    def test_names_are_paired_without_ai(self) -> None:
+        expected = {"Jacob": "Gia-cốp", "Rubén": "Ru-bên", "Simeón": "Si-mê-ôn", "Judá": "Giu-đa", "Egipto": "Ai Cập", "Israel": "Y-sơ-ra-ên"}
+        for word, replacement in expected.items():
+            self.assertEqual(self.words.replacement(word, self.SOURCE, self.TARGET), replacement, word)
+        self.assertEqual(self.words.replacement("46", self.SOURCE, self.TARGET), "46")
+        self.assertEqual(self.words.replacement("Rubén Simeón", self.SOURCE, self.TARGET), "Ru-bên Si-mê-ôn")
+
+    def test_ocr_reading_is_corrected_from_the_verse(self) -> None:
+        self.assertEqual(self.words.best_match("Jac0b", self.SOURCE)[0], "Jacob")
+        self.assertEqual(self.words.best_match("Simeon", self.SOURCE)[0], "Simeón")
+        self.assertEqual(self.words.best_match("Xyzzy", self.SOURCE)[0], "Xyzzy")
+
+    def test_tesseract_tsv_lines(self) -> None:
+        tsv = "\n".join([
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+            "5\t1\t1\t1\t1\t1\t85\t600\t60\t30\t96\tRubén",
+            "5\t1\t1\t1\t1\t2\t150\t600\t70\t30\t94\tSimeón",
+            "5\t1\t2\t1\t1\t1\t900\t600\t20\t30\t20\t~",
+        ])
+        self.assertEqual(self.words.parse_tesseract_tsv(tsv), [("Rubén Simeón", (85, 600, 135, 30), 95.0)])
+
+    def test_glossary_round_trip_and_words_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            book = self.words.Glossary(Path(tmp) / "words.json")
+            for word, value in self.words.parse_words_arg("Jacob=Gia-cốp; Rubén = Ru-bên"):
+                book.set(word, value, "s", "vt")
+            book.save()
+            again = self.words.Glossary(Path(tmp) / "words.json")
+            self.assertEqual(again.lookup("JACOB", "S", "VT"), "Gia-cốp")
+            self.assertEqual(again.lookup("Ruben", "S", "VT"), "Ru-bên")
+            self.assertTrue(again.remove("Jacob", "S", "VT"))
+            self.assertIsNone(again.lookup("Jacob", "S", "VT"))
+
+    def test_verse_html_is_plain_text(self) -> None:
+        content = '<span class="verseNum">8</span> Estos son<a class="footnoteLink" href="#">*</a> los hijos de Is′ra·el<a class="xrefLink">+</a>&nbsp;y'
+        self.assertEqual(self.words.plain_verse_html(content), "Estos son los hijos de Is′ra·el y")
+
+    def test_filter_chain_split_keeps_escaped_commas(self) -> None:
+        chain = "removelogo=f='/a.pgm',removelogo=f='/b.pgm':enable='between(t\\,1\\,2)',drawtext=text='a,b':enable='between(t\\,0\\,1)'"
+        self.assertEqual(self.slverse.delogo_only(chain), "removelogo=f='/a.pgm',removelogo=f='/b.pgm':enable='between(t\\,1\\,2)'")
+        self.assertEqual(self.slverse.without_delogo(chain), "drawtext=text='a,b':enable='between(t\\,0\\,1)'")
+
+    def test_overlay_removes_and_redraws_each_word_while_it_shows(self) -> None:
+        sv = load_script_module("slverse")
+        sv.resolve_font_paths = lambda config: (None, None)
+        sv.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+        cfg = dict(sv.DEFAULT_CONFIG, default_target_lang="FSL")
+        word = {"replacement": "Gia-cốp", "box": (80, 590, 140, 50), "text_box": (85, 596, 120, 30), "start": 1.2, "end": 3.4, "mask": "/tmp/w.pgm", "color": "0xEEEEEE", "text": "Jacob"}
+        overlay = sv.build_overlay_filter("BVL", "Sáng-thế", 46, [(8, 0.0, 5.0)], cfg, show_box=False, detected_caption_box=(100, 57, 200, 26), screen_words=[word])
+        self.assertIn("removelogo=f='/tmp/w.pgm':enable='between(t\\,1.200\\,3.400)'", sv.delogo_only(overlay))
+        self.assertIn("drawtext=text='Gia-cốp'", overlay)
+        self.assertIn("fontcolor=0xEEEEEE", overlay)
+        self.assertIn("fontsize=40", overlay)
+
+    def test_words_command(self) -> None:
+        sv = load_script_module("slverse")
+        with tempfile.TemporaryDirectory() as tmp:
+            sv.CONFIG_DIR = Path(tmp)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="set", pair="S>VT", word="Jacob", replacement="Gia-cốp")), 0)
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="list", pair=None, word=None, replacement=None)), 0)
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="remove", pair="S>VT", word="Jacob", replacement=None)), 0)
+            self.assertIn("S>VT\tjacob\tGia-cốp", out.getvalue())
+
+    def test_setting_is_off_by_default_and_known(self) -> None:
+        self.assertEqual(self.slverse.DEFAULT_CONFIG["replace_words"], "false")
+        self.assertIn("replace_words", self.slverse.BOOLEAN_CONFIG_KEYS)
+        self.assertIn("replace_words", self.slverse.PROVENANCE_SETTING_KEYS)
+        self.assertEqual(self.slverse.jw_code_for_locale("es"), "S")
+
+    def test_overlay_follows_each_grey_step(self) -> None:
+        sv = load_script_module("slverse")
+        sv.resolve_font_paths = lambda config: (None, None)
+        sv.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+        cfg = dict(sv.DEFAULT_CONFIG, default_target_lang="FSL")
+        word = {"replacement": "Phê-rết", "box": (1110, 90, 100, 40), "text_box": (1120, 98, 80, 30), "start": -1.0, "end": 7.0,
+                "mask": "/tmp/p.pgm", "text": "Pérez", "colors": [(-1.0, 1.5, "0x989898"), (1.5, 3.0, "0xEDEDED"), (3.0, 7.0, "0x989898")]}
+        overlay = sv.build_overlay_filter("BVL", "Ma-thi-ơ", 1, [(3, 0.0, 6.0)], cfg, show_box=False, detected_caption_box=(100, 57, 200, 26), screen_words=[word])
+        self.assertEqual(overlay.count("drawtext=text='Phê-rết'"), 3)
+        self.assertIn("fontcolor=0xEDEDED", overlay)
+        self.assertIn("between(t\\,1.500\\,3.000)", overlay)
+
+    def test_box_bytes_cuts_a_box_out_of_a_region(self) -> None:
+        sv = load_script_module("slverse")
+        region = bytes(range(20))  # 5 wide, 4 high, top-left at (10, 20) in the picture
+        self.assertEqual(sv._box_bytes(region, 5, (11, 21, 2, 2), (10, 20)), bytes([6, 7, 11, 12]))
+        self.assertEqual(bytes([0, 3, 0, 255]).translate(sv._TO_BIT_FROM_LEVEL), bytes([0, 1, 0, 1]))
+        self.assertEqual(bytes([0, 255]).translate(sv._TO_BIT_FROM_INK), bytes([1, 0]))
