@@ -3729,3 +3729,10 @@ class SlverseScreenWordsTest(unittest.TestCase):
         self.assertEqual(overlay.count("drawtext=text='Phê-rết'"), 3)
         self.assertIn("fontcolor=0xEDEDED", overlay)
         self.assertIn("between(t\\,1.500\\,3.000)", overlay)
+
+    def test_box_bytes_cuts_a_box_out_of_a_region(self) -> None:
+        sv = load_script_module("slverse")
+        region = bytes(range(20))  # 5 wide, 4 high, top-left at (10, 20) in the picture
+        self.assertEqual(sv._box_bytes(region, 5, (11, 21, 2, 2), (10, 20)), bytes([6, 7, 11, 12]))
+        self.assertEqual(bytes([0, 3, 0, 255]).translate(sv._TO_BIT_FROM_LEVEL), bytes([0, 1, 0, 1]))
+        self.assertEqual(bytes([0, 255]).translate(sv._TO_BIT_FROM_INK), bytes([1, 0]))

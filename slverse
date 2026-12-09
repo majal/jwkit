@@ -2647,18 +2647,36 @@ def _glyph_image(source, timestamp, blank_boxes, out_path, floor=150):
     except Exception:
         return False
 
+_TO_BIT_FROM_INK = bytes([1] + [0] * 255)      # PGM from _glyph_image: black (0) = text
+_TO_BIT_FROM_LEVEL = bytes([0] + [1] * 255)    # stream: any non-zero level = text
+
+
+def _box_bytes(frame, frame_width, box, origin=(0, 0)):
+    """The bytes of `box` (x, y, w, h) out of a one-byte-per-pixel frame whose
+    top-left is at `origin` in the picture."""
+    x, y, w, h = box
+    ox, oy = origin
+    return b"".join(frame[(y - oy + row) * frame_width + (x - ox):(y - oy + row) * frame_width + (x - ox) + w] for row in range(h))
+
+
 def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config, floor=150):
     """Words shown as text in the picture between start_time and end_time
     (seconds in `source`), outside `blank_boxes` (the caption, the letter
-    line). A frame every WORD_SAMPLE_STEP s is turned into black-on-white
-    text (white or grey, from `floor` up) and read by tesseract; readings of
-    the same place and text are one word. Its first and last frame are found
-    by halving the gap (a word already showing when the clip starts, or still
-    showing when it ends, covers the whole edge), and so are the moments its
-    letters change grey (the name being signed is white, the others grey).
+    line).
+
+    1. A frame every WORD_SAMPLE_STEP s is turned into black-on-white text
+       (white or grey, from `floor` up) and read by tesseract; readings of
+       the same place and text are one word, and those frames give the
+       word's looks (the name being signed is drawn bolder and bigger).
+    2. One ffmpeg pass then reads every frame of the area the words use, as
+       text brightness (0 where no text). In each frame a word is there when
+       the text in its box has the shape of one of its looks (overlap >=
+       45%), so its first and last frame are exact, and a list changing at
+       the next verse is not mistaken for it; the text brightness gives the
+       moments it turns white or grey.
     Returns [{"text", "box", "text_box", "start", "end", "mask", "colors"}]
     in source seconds; `colors` is [(start, end, "0xRRGGBB")] and `mask` a
-    removelogo PGM of the word's own letters."""
+    removelogo PGM of the word's letters in all its looks."""
     if shutil.which("tesseract") is None or end_time <= start_time or str(source).lower().startswith(("http://", "https://")):
         return []
     frame_size = probe_video_size(source)
@@ -2669,6 +2687,15 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
     count = max(2, int((last - first) / WORD_SAMPLE_STEP) + 1)
     times = [first + (last - first) * i / (count - 1) for i in range(count)]
     tmp = Path(tempfile.mkdtemp(prefix="slverse-words-"))
+    try:
+        return _find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config, floor, frame_size, times, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config, floor, frame_size, times, tmp):
+    frame_w, frame_h = frame_size
+    count = len(times)
 
     def read(index):
         image = tmp / f"f{index}.pgm"
@@ -2680,11 +2707,8 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
             return []
         return [line for line in words_lib.parse_tesseract_tsv(tsv) if 10 <= line[1][3] <= 90]
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, count)) as pool:
-            readings = list(pool.map(read, range(count)))
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(2, min(8, os.cpu_count() or 4, count))) as pool:
+        readings = list(pool.map(read, range(count)))
 
     groups = []  # {"texts": [...], "boxes": [...], "seen": [indices], "conf": max}
     for index, lines in enumerate(readings):
@@ -2698,116 +2722,175 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
             home["seen"].append(index)
             home["conf"] = max(home["conf"], conf)
 
-    grow = int(config.get("delogo_mask_grow", DEFAULT_CONFIG["delogo_mask_grow"]))
+    def sample_image(index):
+        # The black-on-white text picture of sample `index` (header skipped).
+        try:
+            data = (tmp / f"f{index}.pgm").read_bytes()
+        except OSError:
+            return None
+        parts = data.split(maxsplit=4)  # P5, width, height, maxval, pixels
+        if len(parts) < 5 or parts[0] != b"P5":
+            return None
+        pixels = parts[4]
+        return pixels[-frame_w * frame_h:] if len(pixels) >= frame_w * frame_h else None
+
+    images = {}
     words = []
     for group in groups:
         if len(group["seen"]) < 2 and group["conf"] < 75:
             continue  # one doubtful reading: likely not text
-        text = max(set(group["texts"]), key=group["texts"].count)
         x0 = max(0, min(b[0] for b in group["boxes"]) - 6)
         y0 = max(0, min(b[1] for b in group["boxes"]) - 6)
         x1 = min(frame_w, max(b[0] + b[2] for b in group["boxes"]) + 6)
         y1 = min(frame_h, max(b[1] + b[3] for b in group["boxes"]) + 6)
         box = (x0, y0, x1 - x0, y1 - y0)
-        bx, by, bw, bh = box
-
-        # The word's own letters in every look it has: the name being signed
-        # is drawn bolder and a little bigger (and the list shifts), so the
-        # mask is the union of all the frames that show it, or a highlighted
-        # look would leave its edges behind.
         seen = group["seen"]
-        picks = seen if len(seen) <= 24 else [seen[round(k * (len(seen) - 1) / 23)] for k in range(24)]
-        crops = {i: _crop_rgb(source, times[i], box) for i in picks}
-        masks = {i: _text_pixels(raw, bw, bh, floor) for i, raw in crops.items() if raw}
-        masks = {i: m for i, m in masks.items() if m is not None}
-        if not masks:
+        picks = seen if len(seen) <= 12 else [seen[round(k * (len(seen) - 1) / 11)] for k in range(12)]
+        looks = []
+        for index in picks:
+            if index not in images:
+                images[index] = sample_image(index)
+            if images[index] is None:
+                continue
+            look = int.from_bytes(_box_bytes(images[index], frame_w, box).translate(_TO_BIT_FROM_INK), "big")
+            if look.bit_count() >= 10:
+                looks.append(look)
+        if looks:
+            words.append({"text": max(set(group["texts"]), key=group["texts"].count), "box": box, "looks": looks,
+                          "seen_times": [times[i] for i in seen]})
+    if not words:
+        return []
+
+    # One pass over every frame of the area the words use.
+    rx = min(w["box"][0] for w in words)
+    ry = min(w["box"][1] for w in words)
+    rw = max(w["box"][0] + w["box"][2] for w in words) - rx
+    rh = max(w["box"][1] + w["box"][3] for w in words) - ry
+    try:
+        fps = probe_video_fps(source)
+    except Exception:
+        fps = 30000 / 1001
+    keep = f"lte(abs(cb(X\\,Y)-128)\\,18)*lte(abs(cr(X\\,Y)-128)\\,18)*gte(lum(X\\,Y)\\,{floor})"
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{start_time:.3f}", "-i", str(source),
+           "-t", f"{end_time - start_time:.3f}", "-vf",
+           f"crop={rw}:{rh}:{rx}:{ry},format=yuv444p,geq=lum='if({keep}\\,max(lum(X\\,Y)\\,1)\\,0)':cb=128:cr=128,format=gray",
+           "-f", "rawvideo", "pipe:1"]
+    frame_bytes = rw * rh
+    for word in words:
+        word.update(present=[], level=[], kept={})
+    try:
+        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return []
+    frame_index = 0
+    while True:
+        frame = process.stdout.read(frame_bytes)
+        if len(frame) < frame_bytes:
+            break
+        for word in words:
+            raw = _box_bytes(frame, rw, word["box"], (rx, ry))
+            text = int.from_bytes(raw.translate(_TO_BIT_FROM_LEVEL), "big")
+            on = text.bit_count()
+            here = False
+            if on >= 10:
+                for look in word["looks"]:
+                    either = (text | look).bit_count()
+                    if either and (text & look).bit_count() / either >= 0.45:
+                        here = True
+                        break
+            word["present"].append(here)
+            word["level"].append(sum(raw) / on if here else 0)
+            if here and frame_index % 6 == 0:
+                word["kept"][frame_index] = raw
+        frame_index += 1
+    process.stdout.close()
+    process.wait()
+    if frame_index == 0:
+        return []
+
+    grow = int(config.get("delogo_mask_grow", DEFAULT_CONFIG["delogo_mask_grow"]))
+    results = []
+    for word in words:
+        present = word["present"]
+        bx, by, bw, bh = word["box"]
+        # The run of frames around the readings (a gap of up to 3 frames, a hand passing, is bridged).
+        anchors = [min(len(present) - 1, max(0, round((t - start_time) * fps))) for t in word["seen_times"]]
+        anchors = [a for a in anchors if present[a]] or [a for a in range(len(present)) if present[a]][:1]
+        if not anchors:
             continue
-        letters = bytearray(bw * bh)
-        for mask in masks.values():
-            for index, on in enumerate(mask):
-                if on:
-                    letters[index] = 1
-        letter_count = sum(letters)
-        if letter_count < 10:
+        first_frame, last_frame = min(anchors), max(anchors)
+        while first_frame > 0 and any(present[f] for f in range(max(0, first_frame - 3), first_frame)):
+            first_frame -= 1
+        while last_frame < len(present) - 1 and any(present[f] for f in range(last_frame + 1, min(len(present), last_frame + 4))):
+            last_frame += 1
+        word_start = start_time - 1.0 if first_frame == 0 else start_time + first_frame / fps
+        word_end = end_time + 1.0 if last_frame >= len(present) - 1 else start_time + (last_frame + 1) / fps
+
+        # White/grey steps: a change that lasts at least 3 frames.
+        steps = []  # [first_frame, [levels]]
+        pending = []
+        for f in range(first_frame, last_frame + 1):
+            if not present[f]:
+                continue
+            level = word["level"][f]
+            if not steps:
+                steps.append([f, [level]])
+                continue
+            current = sorted(steps[-1][1])[len(steps[-1][1]) // 2]
+            if abs(level - current) > 30:
+                pending.append((f, level))
+                if len(pending) >= 3:
+                    steps.append([pending[0][0], [lv for _, lv in pending]])
+                    pending = []
+            else:
+                steps[-1][1].extend(lv for _, lv in pending)
+                pending = []
+                steps[-1][1].append(level)
+        if not steps:
             continue
 
-        shapes = [bytes(m) for m in masks.values() if sum(m) >= 10]
+        def step_color(step_first, step_last):
+            # Median text brightness in a kept frame of the step (mean as fallback).
+            frames = [f for f in word["kept"] if step_first <= f <= step_last]
+            if frames:
+                raw = word["kept"][frames[len(frames) // 2]]
+                values = sorted(v for v in raw if v)
+                if values:
+                    return values[len(values) // 2]
+            levels = [word["level"][f] for f in range(step_first, step_last + 1) if present[f]]
+            return round(sorted(levels)[len(levels) // 2]) if levels else 200
 
-        def level_at(timestamp, raw=None):
-            # Median brightness of the word's text pixels, or None when the
-            # word is not there. "There" means the text in the box has the
-            # shape of one of its own looks (overlap >= 45%), so another
-            # name fading in or out at the same place (a list changing at
-            # the next verse) does not count.
-            raw = raw if raw is not None else _crop_rgb(source, timestamp, box)
-            text = _text_pixels(raw, bw, bh, floor) if raw else None
-            if text is None or sum(text) < 10:
-                return None
-            best = 0.0
-            for shape in shapes:
-                both = sum(1 for a, b in zip(text, shape) if a and b)
-                either = sum(1 for a, b in zip(text, shape) if a or b)
-                best = max(best, both / either if either else 0.0)
-            if best < 0.45:
-                return None
-            values = sorted(max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(text) if on)
-            return values[len(values) // 2]
-
-        def edge(outside, inside):
-            # Halve the gap between a time without the word and one with it.
-            for _ in range(5):
-                middle = (outside + inside) / 2
-                if level_at(middle) is not None:
-                    inside = middle
-                else:
-                    outside = middle
-            return inside
-
-        first_seen, last_seen = group["seen"][0], group["seen"][-1]
-        if first_seen == 0:
-            word_start = start_time - 1.0  # already showing in the clip's first frames
-        else:
-            word_start = edge(times[first_seen - 1] if first_seen > 0 else start_time, times[first_seen])
-        if last_seen == count - 1:
-            word_end = end_time + 1.0  # still showing in the clip's last frames
-        else:
-            word_end = edge(times[last_seen + 1] if last_seen + 1 < count else end_time, times[last_seen])
-
-        # Its grey over time: one step per change (white while signed, grey otherwise).
-        seen_levels = [(times[i], level_at(times[i], crops.get(i))) for i in range(first_seen, last_seen + 1)]
-        seen_levels = [(t, v) for t, v in seen_levels if v is not None]
-        if not seen_levels:
-            continue
-        steps = [[word_start, seen_levels[0][1]]]
-        previous_time = seen_levels[0][0]
-        for t, v in seen_levels[1:]:
-            current = steps[-1][1]
-            if abs(v - current) > 30:
-                low, high = previous_time, t
-                for _ in range(5):
-                    middle = (low + high) / 2
-                    level = level_at(middle)
-                    if level is not None and abs(level - current) <= abs(level - v):
-                        low = middle
-                    else:
-                        high = middle
-                steps.append([high, v])
-            previous_time = t
         colors = []
-        for n, (step_start, level) in enumerate(steps):
-            step_end = steps[n + 1][0] if n + 1 < len(steps) else word_end
-            colors.append((step_start, step_end, f"0x{level:02X}{level:02X}{level:02X}"))
+        for n, (step_first, _) in enumerate(steps):
+            step_last = steps[n + 1][0] - 1 if n + 1 < len(steps) else last_frame
+            level = max(0, min(255, step_color(step_first, step_last)))
+            a = word_start if n == 0 else start_time + step_first / fps
+            b = word_end if n + 1 == len(steps) else start_time + steps[n + 1][0] / fps
+            colors.append((a, b, f"0x{level:02X}{level:02X}{level:02X}"))
 
-        mask_key = hashlib.sha1(f"w2|{Path(source).resolve()}|{box}|{word_start:.3f}|{grow}|{floor}".encode()).hexdigest()[:20]
-        mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, box, _grow_mask(letters, bw, bh, grow))
-        # Size and place of the new word: from its plain (dimmest) look.
-        plain = min(masks, key=lambda i: level_at(times[i], crops.get(i)) or 999)
-        shape = masks[plain] if sum(masks[plain]) >= 10 else letters
-        rows = [r for r in range(bh) if any(shape[r * bw:(r + 1) * bw])]
-        cols = [c for c in range(bw) if any(shape[r * bw + c] for r in rows)]
+        union = 0
+        for look in word["looks"]:
+            union |= look
+        letters = bytearray(union.to_bytes(bw * bh, "big"))
+        mask_key = hashlib.sha1(f"w3|{Path(source).resolve()}|{word['box']}|{word_start:.3f}|{grow}|{floor}".encode()).hexdigest()[:20]
+        mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, word["box"], _grow_mask(letters, bw, bh, grow))
+        # Size and place of the new word: from its plain (smallest) look.
+        plain = bytearray(min(word["looks"], key=lambda look: look.bit_count()).to_bytes(bw * bh, "big"))
+        rows = [r for r in range(bh) if any(plain[r * bw:(r + 1) * bw])]
+        cols = [c for c in range(bw) if any(plain[r * bw + c] for r in rows)]
         text_box = (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
-        words.append({"text": text, "box": box, "text_box": text_box, "start": word_start, "end": word_end, "mask": mask_path, "colors": colors})
-    return words
+        results.append({"text": word["text"], "box": word["box"], "text_box": text_box, "start": word_start, "end": word_end,
+                        "mask": mask_path, "colors": colors})
+    # Two words in the same place never show at once: the earlier one ends
+    # where the later one starts (a list changing at the next verse).
+    for older in results:
+        for newer in results:
+            if newer is older or newer["start"] <= older["start"] or newer["start"] >= older["end"]:
+                continue
+            if words_lib.box_overlap(older["box"], newer["box"]) >= 0.3:
+                older["end"] = newer["start"]
+                older["colors"] = [(a, min(b, newer["start"]), c) for a, b, c in older["colors"] if a < newer["start"]]
+    return results
 
 def chapter_verse_texts(lang_code, book_num, chapter, state=None, config=None):
     """{verse: plain text} for a chapter from jw.org (kept on disk)."""
