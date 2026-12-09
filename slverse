@@ -1811,14 +1811,24 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             f"removelogo=f='{Path(word['mask']).as_posix()}':enable='between(t\\,{word['start']:.3f}\\,{word['end']:.3f})'"
             for word in screen_words
         ] + [part for part in filters if not _is_caption_removal(part)]
+        # Same size and baseline as the letters each word replaces: the word
+        # as read, drawn in our font, tells how tall it is per em and where
+        # its baseline sits (so "J" tails and accents don't mislead). Names
+        # of one list share one size in the video, so sizes within 30% of
+        # the clip's middle size are made equal (no word looks bigger).
+        measured = []
         for word in screen_words:
-            # Same size and baseline as the letters it replaces: the word as
-            # read, drawn in our font, tells how tall it is per em and where
-            # its baseline sits (so "J" tails and accents don't mislead).
             wx, wy, ww, wh = word.get("text_box") or word["box"]
             height_em, above_em = text_extent_em(word["text"], main_font)
-            size = max(12, min(96, round(wh / height_em)))
-            baseline = wy + round(above_em * size)
+            measured.append((wy, wh, height_em, above_em, max(12, min(96, round(wh / height_em)))))
+        sizes = sorted(m[4] for m in measured)
+        middle_size = sizes[len(sizes) // 2] if sizes else 0
+        for word, (wy, wh, height_em, above_em, size) in zip(screen_words, measured):
+            wx = (word.get("text_box") or word["box"])[0]
+            if middle_size and abs(size - middle_size) <= middle_size * 0.3:
+                size = middle_size
+            # Keep the word's vertical centre where the original's was.
+            baseline = round(wy + wh / 2 - height_em * size / 2 + above_em * size)
             # One drawtext per grey step: the name being signed is white.
             for step_start, step_end, color in word.get("colors") or [(word["start"], word["end"], word.get("color", "white"))]:
                 filters.append(
@@ -2694,32 +2704,53 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
         if len(group["seen"]) < 2 and group["conf"] < 75:
             continue  # one doubtful reading: likely not text
         text = max(set(group["texts"]), key=group["texts"].count)
-        x0 = max(0, min(b[0] for b in group["boxes"]) - 4)
-        y0 = max(0, min(b[1] for b in group["boxes"]) - 4)
-        x1 = min(frame_w, max(b[0] + b[2] for b in group["boxes"]) + 4)
-        y1 = min(frame_h, max(b[1] + b[3] for b in group["boxes"]) + 4)
+        x0 = max(0, min(b[0] for b in group["boxes"]) - 6)
+        y0 = max(0, min(b[1] for b in group["boxes"]) - 6)
+        x1 = min(frame_w, max(b[0] + b[2] for b in group["boxes"]) + 6)
+        y1 = min(frame_h, max(b[1] + b[3] for b in group["boxes"]) + 6)
         box = (x0, y0, x1 - x0, y1 - y0)
         bx, by, bw, bh = box
 
-        # The word's own letters: low-colour pixels steady over the frames that show it.
-        crops = {i: _crop_rgb(source, times[i], box) for i in group["seen"][:8]}
-        masks = [_text_pixels(raw, bw, bh, floor) for raw in crops.values() if raw]
+        # The word's own letters in every look it has: the name being signed
+        # is drawn bolder and a little bigger (and the list shifts), so the
+        # mask is the union of all the frames that show it, or a highlighted
+        # look would leave its edges behind.
+        seen = group["seen"]
+        picks = seen if len(seen) <= 24 else [seen[round(k * (len(seen) - 1) / 23)] for k in range(24)]
+        crops = {i: _crop_rgb(source, times[i], box) for i in picks}
+        masks = {i: _text_pixels(raw, bw, bh, floor) for i, raw in crops.items() if raw}
+        masks = {i: m for i, m in masks.items() if m is not None}
         if not masks:
             continue
-        letters = _steady_glyph_mask(masks, bw * bh) if len(masks) >= 2 else masks[0]
+        letters = bytearray(bw * bh)
+        for mask in masks.values():
+            for index, on in enumerate(mask):
+                if on:
+                    letters[index] = 1
         letter_count = sum(letters)
         if letter_count < 10:
             continue
 
+        shapes = [bytes(m) for m in masks.values() if sum(m) >= 10]
+
         def level_at(timestamp, raw=None):
-            # Median brightness of the word's letter pixels (None: no word there).
+            # Median brightness of the word's text pixels, or None when the
+            # word is not there. "There" means the text in the box has the
+            # shape of one of its own looks (overlap >= 45%), so another
+            # name fading in or out at the same place (a list changing at
+            # the next verse) does not count.
             raw = raw if raw is not None else _crop_rgb(source, timestamp, box)
-            if not raw:
+            text = _text_pixels(raw, bw, bh, floor) if raw else None
+            if text is None or sum(text) < 10:
                 return None
-            values = sorted(max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(letters) if on)
-            on = sum(1 for i, v in enumerate(letters) if v and max(raw[i * 3:i * 3 + 3]) >= floor)
-            if on < letter_count * 0.5:
+            best = 0.0
+            for shape in shapes:
+                both = sum(1 for a, b in zip(text, shape) if a and b)
+                either = sum(1 for a, b in zip(text, shape) if a or b)
+                best = max(best, both / either if either else 0.0)
+            if best < 0.45:
                 return None
+            values = sorted(max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(text) if on)
             return values[len(values) // 2]
 
         def edge(outside, inside):
@@ -2769,8 +2800,11 @@ def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, conf
 
         mask_key = hashlib.sha1(f"w2|{Path(source).resolve()}|{box}|{word_start:.3f}|{grow}|{floor}".encode()).hexdigest()[:20]
         mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, box, _grow_mask(letters, bw, bh, grow))
-        rows = [r for r in range(bh) if any(letters[r * bw:(r + 1) * bw])]
-        cols = [c for c in range(bw) if any(letters[r * bw + c] for r in rows)]
+        # Size and place of the new word: from its plain (dimmest) look.
+        plain = min(masks, key=lambda i: level_at(times[i], crops.get(i)) or 999)
+        shape = masks[plain] if sum(masks[plain]) >= 10 else letters
+        rows = [r for r in range(bh) if any(shape[r * bw:(r + 1) * bw])]
+        cols = [c for c in range(bw) if any(shape[r * bw + c] for r in rows)]
         text_box = (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
         words.append({"text": text, "box": box, "text_box": text_box, "start": word_start, "end": word_end, "mask": mask_path, "colors": colors})
     return words
@@ -2843,8 +2877,8 @@ def screen_word_replacements(source, start_time, end_time, verse_windows, detect
         if not replacement:
             print(COLOR.yellow(f"  {text} ({label}) -> ? left as it is; fix with --words \"{text}=...\""))
             continue
-        if replacement.strip() == text.strip():
-            continue  # already right ("Rubén" -> "Ru-bên" is still a change)
+        # A name spelt the same ("Ram") is redrawn too, so every name of a
+        # list is in the same font.
         if not quiet:
             print(f"  {text} ({label}) -> {replacement}")
         colors = [(a - start_time, b - start_time, color) for a, b, color in word.get("colors", [])]
