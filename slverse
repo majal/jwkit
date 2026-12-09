@@ -1286,7 +1286,7 @@ def run_ffmpeg(args, duration=None, slow_after=4.0, label="Encoding"):
     progress bar once a run has actually taken longer than `slow_after`
     seconds, instead of going silent on a genuinely slow one (a long clip,
     a CPU-bound filter)."""
-    base = [FFMPEG_BIN, "-hide_banner", "-loglevel", "warning", "-y"]
+    base = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y"]
     print()
     print(COLOR.header(f"{label}..."))
     print(f"Running: {' '.join(base + args)}")
@@ -1470,7 +1470,7 @@ def add_verse_chapters(output_file, chapters_meta, verses, start_time, end_time,
         for chapter_start, chapter_end, title in chapter_rows:
             lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={round(chapter_start * 1000)}", f"END={round(chapter_end * 1000)}", f"title={title}"]
         metadata_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        subprocess.run([FFMPEG_BIN, "-hide_banner", "-loglevel", "warning", "-y", "-i", str(output_file), "-i", str(metadata_file), "-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy", str(remuxed)], check=True)
+        subprocess.run([FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "warning", "-y", "-i", str(output_file), "-i", str(metadata_file), "-map", "0", "-map_metadata", "0", "-map_chapters", "1", "-c", "copy", str(remuxed)], check=True)
         os.replace(remuxed, output_file)
 
 def google_fonts_ttf_url(family, weight):
@@ -1977,7 +1977,7 @@ def _decode_label_frames(source, seek, frame_count, crop):
     from duplicating or dropping frames across a timestamp gap, which would
     shift every index."""
     left, top, width, height = crop
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "info", "-ss", f"{seek:.3f}", "-i", str(source),
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "info", "-ss", f"{seek:.3f}", "-i", str(source),
            "-frames:v", str(frame_count), "-vf", f"crop={width}:{height}:{left}:{top},format=gray,showinfo",
            "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1"]
     proc = subprocess.run(cmd, check=True, capture_output=True, timeout=60)
@@ -2337,7 +2337,7 @@ def detect_caption_box(source, start_time, end_time, config, samples=None):
     def sample_box(index):
         fraction = (index + 1) / (samples + 1)
         timestamp = start_time + (end_time - start_time) * fraction
-        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
         try:
             raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
         except Exception:
@@ -2485,7 +2485,7 @@ def detect_caption_mask(source, start_time, end_time, box, config, extra_box=Non
     times = [first + (last - first) * index / (count - 1) for index in range(count)]
 
     def sample(timestamp):
-        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
         try:
             raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
         except Exception:
@@ -2516,7 +2516,7 @@ def detect_letter_line(source, start_time, end_time, box, config):
     times = [first + (last - first) * index / (count - 1) for index in range(count)]
 
     def sample(timestamp):
-        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
         try:
             raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
         except Exception:
@@ -2560,7 +2560,7 @@ def text_extent_em(text, font_path):
         return 0.75, 0.75
     font = str(font_path).replace("\\", "/").replace(":", "\\:").replace("'", "")
     safe = str(text).replace("\\", "").replace("'", "").replace(":", "\\:").replace("%", "")
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1600x300", "-frames:v", "1",
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1600x300", "-frames:v", "1",
            "-vf", f"drawtext=fontfile='{font}':text='{safe}':fontsize=100:fontcolor=white:x=10:y=200-max_glyph_a", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
     try:
         raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
@@ -2593,7 +2593,7 @@ def _text_floor(source, timestamp, box):
     ones (a list shows the name being signed white, the others grey)."""
     x, y, w, h = box
     crop = (max(0, x - 20), max(0, y - 20), w + 40, h + 40)
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={crop[2]}:{crop[3]}:{crop[0]}:{crop[1]},format=gray", "-f", "rawvideo", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={crop[2]}:{crop[3]}:{crop[0]}:{crop[1]},format=gray", "-f", "rawvideo", "pipe:1"]
     try:
         raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
     except Exception:
@@ -2617,7 +2617,7 @@ def _text_pixels(raw, width, height, floor):
 
 def _crop_rgb(source, timestamp, box):
     x, y, w, h = box
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={w}:{h}:{x}:{y},format=rgb24", "-f", "rawvideo", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={w}:{h}:{x}:{y},format=rgb24", "-f", "rawvideo", "pipe:1"]
     try:
         raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
     except Exception:
@@ -2630,7 +2630,7 @@ def _glyph_image(source, timestamp, blank_boxes, out_path, floor=150):
     keep = f"lte(abs(cb(X\\,Y)-128)\\,18)*lte(abs(cr(X\\,Y)-128)\\,18)*gte(lum(X\\,Y)\\,{floor})"
     chain = [f"format=yuv444p,geq=lum='if({keep}\\,0\\,255)':cb=128:cr=128,format=gray"]
     chain += [f"drawbox=x={x}:y={y}:w={w}:h={h}:color=white:t=fill" for x, y, w, h in blank_boxes]
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", ",".join(chain), str(out_path)]
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", ",".join(chain), str(out_path)]
     try:
         subprocess.run(cmd, check=True, capture_output=True, timeout=30)
         return True
@@ -2899,7 +2899,7 @@ def _thin_curve(points, tolerance=FADE_CURVE_TOLERANCE):
 def _gray_crops(source, start, duration, crop, fps=FADE_SAMPLE_FPS):
     """Grey crops of `source` from `start` for `duration` seconds, `fps` a second."""
     left, top, width, height = crop
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(source), "-t", f"{max(duration, 1 / fps):.3f}", "-vf", f"fps={fps},crop={width}:{height}:{left}:{top},format=gray", "-f", "rawvideo", "pipe:1"]
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(source), "-t", f"{max(duration, 1 / fps):.3f}", "-vf", f"fps={fps},crop={width}:{height}:{left}:{top},format=gray", "-f", "rawvideo", "pipe:1"]
     try:
         raw = subprocess.run(cmd, check=True, capture_output=True, timeout=30).stdout
     except Exception:
@@ -3078,7 +3078,7 @@ def detect_delogo_occlusion(source, box, start_time, end_time, samples=5):
     hit_timestamps = []
     for i in range(samples):
         timestamp = start_time + step * (i + 0.5)
-        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", str(timestamp), "-i", str(source), "-frames:v", "1", "-vf", f"crop={cw}:{ch}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-ss", str(timestamp), "-i", str(source), "-frames:v", "1", "-vf", f"crop={cw}:{ch}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
         try:
             raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
         except Exception:
@@ -3897,7 +3897,7 @@ def find_or_generate_bench_sample(config, tmp_dir):
     candidate = next(cache_dir.rglob("*.mp4"), None) if cache_dir.exists() else None
     sample = Path(tmp_dir) / "bench_sample.mp4"
     if candidate:
-        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-ss", "5", "-i", str(candidate), "-t", "8",
+        cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-ss", "5", "-i", str(candidate), "-t", "8",
                "-c:v", "libx264", "-crf", "12", "-preset", "fast", "-an", str(sample)]
         try:
             subprocess.run(cmd, check=True, timeout=60)
@@ -3905,7 +3905,7 @@ def find_or_generate_bench_sample(config, tmp_dir):
                 return sample, str(candidate)
         except Exception:
             pass
-    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+    cmd = [FFMPEG_BIN, "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
            "-i", "testsrc2=size=1280x720:rate=30:duration=8",
            "-c:v", "libx264", "-crf", "12", "-preset", "fast", str(sample)]
     subprocess.run(cmd, check=True, timeout=60)
