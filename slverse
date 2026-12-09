@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _jwkit_common
+import _slverse_words as words_lib
 
 # Paths
 CONFIG_DIR = Path.home() / ".config" / "jwkit" / "slverse"
@@ -142,6 +143,7 @@ DEFAULT_CONFIG = {
     "overlay_alpha": "0.66",
     "overlay_source_label_alpha": "0.5",  # small "which SL is this" label under the reference
     "caption_detection": "true",  # measure the burned-in caption from small sampled frame crops; proxy font remains the confidence fallback
+    "replace_words": "false",  # replace names shown as text in the picture ("Jacob" -> "Gia-cốp"); needs tesseract
     "letter_line": "true",  # acrostic chapters (Psalm 119, Lamentations 1-4, ...): replace the video's Hebrew letter line ("א [Aleph]") with the one the book-name language's Bible prints ("א [A-lép]")
     "caption_fade_detection": "true",  # measure how the source caption really fades during a transition and follow it; off = the fixed down/hold/up thirds
     "caption_detection_samples": "3",  # majority-voted interior frames; local segment analysis is normally well under one second
@@ -187,7 +189,7 @@ CONFIG_CHOICES = {
 BOOLEAN_CONFIG_KEYS = {
     "interpolate", "smooth_slow_motion", "auto_sync", "auto_sync_background", "trim_end_transition",
     "trim_mid_transitions", "show_source_lang_label", "fade_in_chapter_open", "mpv_show_osc",
-    "caption_detection", "caption_fade_detection", "letter_line", "rife_scene_detection", "rife_cadence_detection",
+    "caption_detection", "caption_fade_detection", "letter_line", "replace_words", "rife_scene_detection", "rife_cadence_detection",
 }
 
 def validate_config_value(key, value):
@@ -266,6 +268,7 @@ CONFIG_HELP = {
     "overlay_source_label_alpha": "Source-SL label opacity (0-1), when show_source_lang_label is true",
     "caption_detection": "Measure the source caption from sampled video pixels before falling back to proxy-font sizing",
     "caption_detection_samples": "Interior frames sampled for caption measurement (1-9; default 3)",
+    "replace_words": "Replace names shown as text in the picture with the book-name language's form (needs tesseract; corrections: --words or slverse words)",
     "letter_line": "In acrostic chapters, replace the video's Hebrew letter line with the one the book-name language's Bible prints",
     "caption_fade_detection": "Measure how the source caption fades in each transition and make the new reference follow it (local sources; falls back to the fixed fade)",
     "delogo_width_pad": "Extra px of delogo box width beyond the auto-measured source caption",
@@ -1563,7 +1566,7 @@ def wants_overlay(lang, config):
 # can open on up to the whole intro; the ramp is capped so it stays a fade.
 CHAPTER_OPEN_FADE_SECONDS = 1.5
 
-def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None, caption_mask=None, letter_line=None, letter_headings=None):
+def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None, caption_mask=None, letter_line=None, letter_headings=None, screen_words=None):
     """delogo (blur out the source video's own burned-in reference caption)
     + one drawtext per entry in `verse_windows` (each gated to its own
     `enable='between(t,...)'` span, so a multi-verse clip's reference
@@ -1621,6 +1624,11 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
     [A-lép]"). The old line is removed with the caption and the new one is
     drawn in its place, per verse window; the SL label then moves one line
     further down.
+
+    screen_words (replace_words): words shown as text in the picture, each
+    {"replacement", "box", "start", "end", "mask", "color"} on this output's
+    timeline. Each is removed by its own letter mask while it shows and the
+    replacement drawn where it was.
     """
     if not wants_overlay(lang, config):
         return None
@@ -1797,6 +1805,24 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             heading = letter_headings.get(int(label)) if letter_line_y is not None and str(label).isdigit() else None
             if heading:
                 filters.extend(letter_line_filters(heading, x, letter_line_y, fontsize, font_arg, verse_alpha, enable, esc))
+
+    if screen_words and not skip_reference and not show_box:
+        filters = [part for part in filters if _is_caption_removal(part)] + [
+            f"removelogo=f='{Path(word['mask']).as_posix()}':enable='between(t\\,{word['start']:.3f}\\,{word['end']:.3f})'"
+            for word in screen_words
+        ] + [part for part in filters if not _is_caption_removal(part)]
+        for word in screen_words:
+            # Same size and baseline as the letters it replaces: the word as
+            # read, drawn in our font, tells how tall it is per em and where
+            # its baseline sits (so "J" tails and accents don't mislead).
+            wx, wy, ww, wh = word.get("text_box") or word["box"]
+            height_em, above_em = text_extent_em(word["text"], main_font)
+            size = max(12, min(96, round(wh / height_em)))
+            baseline = wy + round(above_em * size)
+            filters.append(
+                f"drawtext=text='{esc(word['replacement'])}'{font_arg}:fontcolor={word.get('color', 'white')}:fontsize={size}"
+                f":x={wx}:y='{baseline}-max_glyph_a':enable='between(t\\,{word['start']:.3f}\\,{word['end']:.3f})'"
+            )
 
     if show_label:
         # A dedicated line-height, not `h`: `h` is the caption's tight glyph
@@ -2524,6 +2550,245 @@ def detect_letter_line(source, start_time, end_time, box, config):
         return None
     return left + x0, top + y0, x1 - x0 + 1, y1 - y0 + 1
 
+def text_extent_em(text, font_path):
+    """(glyph height, height above the baseline) of `text` in `font_path`,
+    per em - measured by drawing it once with ffmpeg at 100 px. Rough
+    defaults without a font or on error."""
+    if not font_path:
+        return 0.75, 0.75
+    font = str(font_path).replace("\\", "/").replace(":", "\\:").replace("'", "")
+    safe = str(text).replace("\\", "").replace("'", "").replace(":", "\\:").replace("%", "")
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=1600x300", "-frames:v", "1",
+           "-vf", f"drawtext=fontfile='{font}':text='{safe}':fontsize=100:fontcolor=white:x=10:y=200-max_glyph_a", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"]
+    try:
+        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+        rows = [r for r in range(300) if max(raw[r * 1600:(r + 1) * 1600]) > 128]
+    except Exception:
+        return 0.75, 0.75
+    if not rows:
+        return 0.75, 0.75
+    return (rows[-1] - rows[0] + 1) / 100, (200 - rows[0]) / 100
+
+WORD_SAMPLE_STEP = 0.8  # seconds between frames read for on-screen words
+_TESSERACT_LANGS = None
+
+def tesseract_language(iso):
+    """tesseract's language for an ISO 639-1 code, if its data is installed,
+    else English (names in Latin letters read fine with it)."""
+    global _TESSERACT_LANGS
+    if _TESSERACT_LANGS is None:
+        try:
+            listing = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True, timeout=15).stdout
+            _TESSERACT_LANGS = {line.strip() for line in listing.splitlines()[1:] if line.strip()}
+        except Exception:
+            _TESSERACT_LANGS = set()
+    wanted = words_lib.TESSERACT_LANGS.get((iso or "").lower())
+    return wanted if wanted in _TESSERACT_LANGS else "eng"
+
+def _glyph_image(source, timestamp, blank_boxes, out_path):
+    """One frame as a black-on-white picture of its near-white text only
+    (what tesseract reads best), with `blank_boxes` painted out."""
+    keep = "lte(abs(cb(X\\,Y)-128)\\,18)*lte(abs(cr(X\\,Y)-128)\\,18)*gte(lum(X\\,Y)\\,150)"
+    chain = [f"format=yuv444p,geq=lum='if({keep}\\,0\\,255)':cb=128:cr=128,format=gray"]
+    chain += [f"drawbox=x={x}:y={y}:w={w}:h={h}:color=white:t=fill" for x, y, w, h in blank_boxes]
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", ",".join(chain), str(out_path)]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        return True
+    except Exception:
+        return False
+
+def _glyph_count(source, timestamp, box):
+    """Near-white pixels inside `box` at `timestamp` (None on error)."""
+    x, y, w, h = box
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={w}:{h}:{x}:{y},format=rgb24", "-f", "rawvideo", "pipe:1"]
+    try:
+        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+    except Exception:
+        return None
+    pixels = _glyph_pixels(raw, w, h)
+    return sum(pixels) if pixels is not None else None
+
+def find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, config):
+    """Words shown as text in the picture between start_time and end_time
+    (seconds in `source`), outside `blank_boxes` (the caption, the letter
+    line). A frame every WORD_SAMPLE_STEP s is turned into black-on-white
+    text and read by tesseract; readings of the same place and text are one
+    word, whose first and last frame are then found by halving the gap.
+    Returns [{"text", "box", "start", "end", "mask", "color"}] in source
+    seconds; `mask` is a removelogo PGM of the word's own letters."""
+    if shutil.which("tesseract") is None or end_time <= start_time or str(source).lower().startswith(("http://", "https://")):
+        return []
+    frame_size = probe_video_size(source)
+    if not frame_size:
+        return []
+    frame_w, frame_h = frame_size
+    first, last = start_time + 0.1, end_time - 0.1
+    count = max(2, int((last - first) / WORD_SAMPLE_STEP) + 1)
+    times = [first + (last - first) * i / (count - 1) for i in range(count)]
+    tmp = Path(tempfile.mkdtemp(prefix="slverse-words-"))
+
+    def read(index):
+        image = tmp / f"f{index}.pgm"
+        if not _glyph_image(source, times[index], blank_boxes, image):
+            return []
+        try:
+            tsv = subprocess.run(["tesseract", str(image), "stdout", "--psm", "11", "-l", tess_lang, "tsv"], capture_output=True, text=True, timeout=60).stdout
+        except Exception:
+            return []
+        return [line for line in words_lib.parse_tesseract_tsv(tsv) if 10 <= line[1][3] <= 90]
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, count)) as pool:
+            readings = list(pool.map(read, range(count)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    groups = []  # {"texts": [...], "boxes": [...], "seen": [indices], "conf": max}
+    for index, lines in enumerate(readings):
+        for text, box, conf in lines:
+            home = next((g for g in groups if words_lib.box_overlap(g["boxes"][-1], box) >= 0.5 and words_lib.ratio(words_lib.key(g["texts"][-1]), words_lib.key(text)) >= 0.6), None)
+            if home is None:
+                home = {"texts": [], "boxes": [], "seen": [], "conf": 0}
+                groups.append(home)
+            home["texts"].append(text)
+            home["boxes"].append(box)
+            home["seen"].append(index)
+            home["conf"] = max(home["conf"], conf)
+
+    grow = int(config.get("delogo_mask_grow", DEFAULT_CONFIG["delogo_mask_grow"]))
+    words = []
+    for group in groups:
+        if len(group["seen"]) < 2 and group["conf"] < 75:
+            continue  # one doubtful reading: likely not text
+        text = max(set(group["texts"]), key=group["texts"].count)
+        x0 = max(0, min(b[0] for b in group["boxes"]) - 4)
+        y0 = max(0, min(b[1] for b in group["boxes"]) - 4)
+        x1 = min(frame_w, max(b[0] + b[2] for b in group["boxes"]) + 4)
+        y1 = min(frame_h, max(b[1] + b[3] for b in group["boxes"]) + 4)
+        box = (x0, y0, x1 - x0, y1 - y0)
+        full = max(1, _glyph_count(source, times[group["seen"][len(group["seen"]) // 2]], box) or 1)
+
+        def present(timestamp):
+            seen = _glyph_count(source, timestamp, box)
+            return seen is not None and seen >= full * 0.5
+
+        def edge(outside, inside):
+            # Halve the gap between a time without the word and one with it.
+            for _ in range(5):
+                middle = (outside + inside) / 2
+                if present(middle):
+                    inside = middle
+                else:
+                    outside = middle
+            return inside
+
+        first_seen, last_seen = group["seen"][0], group["seen"][-1]
+        word_start = edge(times[first_seen - 1] if first_seen > 0 else start_time, times[first_seen])
+        word_end = edge(times[last_seen + 1] if last_seen + 1 < count else end_time, times[last_seen])
+
+        # The word's own letters (steady over the frames that show it) and their grey.
+        sample_times = [times[i] for i in group["seen"]] or [times[first_seen]]
+        masks, grey = [], []
+        bx, by, bw, bh = box
+        for timestamp in sample_times[:6]:
+            cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={bw}:{bh}:{bx}:{by},format=rgb24", "-f", "rawvideo", "pipe:1"]
+            try:
+                raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+            except Exception:
+                continue
+            pixels = _glyph_pixels(raw, bw, bh)
+            if pixels is None:
+                continue
+            masks.append(pixels)
+            grey += [max(raw[i * 3:i * 3 + 3]) for i, on in enumerate(pixels) if on]
+        if not masks:
+            continue
+        letters = _steady_glyph_mask(masks, bw * bh) if len(masks) >= 2 else masks[0]
+        if sum(letters) < 10:
+            continue
+        mask_key = hashlib.sha1(f"w1|{Path(source).resolve()}|{box}|{word_start:.3f}|{grow}".encode()).hexdigest()[:20]
+        mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, box, _grow_mask(letters, bw, bh, grow))
+        level = sorted(grey)[len(grey) // 2] if grey else 255
+        # The letters' own extent: where the new word is drawn, and how big.
+        rows = [r for r in range(bh) if any(letters[r * bw:(r + 1) * bw])]
+        cols = [c for c in range(bw) if any(letters[r * bw + c] for r in rows)]
+        text_box = (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
+        words.append({"text": text, "box": box, "text_box": text_box, "start": word_start, "end": word_end, "mask": mask_path, "color": f"0x{level:02X}{level:02X}{level:02X}"})
+    return words
+
+def chapter_verse_texts(lang_code, book_num, chapter, state=None, config=None):
+    """{verse: plain text} for a chapter from jw.org (kept on disk)."""
+    cache = CONFIG_DIR / "texts" / f"{lang_code.upper()}_{book_num}_{chapter}.json"
+    try:
+        return {int(k): v for k, v in json.loads(cache.read_text(encoding="utf-8")).items()}
+    except Exception:
+        pass
+    base = bible_data_api_url(lang_code, state, config)
+    first = book_num * 1000000 + chapter * 1000 + 1
+    data = fetch_json(f"{base}{first}-{first + 998}") if base else None
+    texts = {}
+    for verse_range in ((data or {}).get("ranges") or {}).values():
+        for verse in verse_range.get("verses", []):
+            try:
+                texts[int(verse.get("verseNumber"))] = words_lib.plain_verse_html(verse.get("content", ""))
+            except (TypeError, ValueError):
+                continue
+    if texts:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(texts, ensure_ascii=False), encoding="utf-8")
+    return texts
+
+def jw_code_for_locale(iso):
+    """jw.org language code for an ISO 639-1 locale ("es" -> "S")."""
+    matches = [code for code, entry in load_jwlangs().items() if entry and str(entry[0]).lower() == (iso or "").lower()]
+    return min(matches, key=len) if matches else None
+
+def glossary():
+    return words_lib.Glossary(CONFIG_DIR / "words.json")
+
+def screen_word_replacements(source, start_time, end_time, verse_windows, detected_box, letter_line, context, config, quiet=False):
+    """find_screen_words + matching, for one clip. Returns screen_words for
+    build_overlay_filter (times on the clip's own timeline) and prints what
+    was found, so a wrong match can be fixed with --words."""
+    if not context or not detected_box:
+        return None
+    if shutil.which("tesseract") is None:
+        print(COLOR.yellow("(replace_words needs tesseract - install it, e.g. brew install tesseract; names in the picture are left as they are)"))
+        return None
+    x, y, w, h = detected_box
+    blank = [(max(0, x - 30), max(0, y - 12), w + 60 + 200, h + 24)]
+    if letter_line:
+        lx, ly, lw, lh = letter_line
+        blank.append((max(0, lx - 30), max(0, ly - 8), lw + 60 + 200, lh + 16))
+    found = find_screen_words(source, start_time, end_time, blank, context["tess_lang"], config)
+    if not found:
+        return None
+    source_texts, target_texts = context["source_texts"], context["target_texts"]
+    book = glossary()
+    pair = (context["source"], context["target"])
+    result = []
+    for word in found:
+        middle = (word["start"] + word["end"]) / 2 - start_time
+        verse = next((v for v, ws, we in verse_windows if ws <= middle <= we), verse_windows[-1][0] if verse_windows else None)
+        # The team sometimes shows the next verse's words in a verse's last frames.
+        candidates = [v for v in (verse, (verse or 0) + 1) if v in source_texts]
+        best = max(((words_lib.best_match(word["text"], source_texts[v]), v) for v in candidates), key=lambda item: item[0][1], default=((word["text"], 0.0), verse))
+        (text, _), verse = best
+        replacement = book.lookup(text, *pair) or book.lookup(word["text"], *pair)
+        if replacement is None and verse in source_texts and verse in target_texts:
+            replacement = words_lib.replacement(text, source_texts[verse], target_texts[verse], source_texts, target_texts)
+        label = f"{word['start'] - start_time:.1f}-{word['end'] - start_time:.1f}s"
+        if not replacement:
+            print(COLOR.yellow(f"  {text} ({label}) -> ? left as it is; fix with --words \"{text}=...\""))
+            continue
+        if replacement.strip() == text.strip():
+            continue  # already right ("Rubén" -> "Ru-bên" is still a change)
+        if not quiet:
+            print(f"  {text} ({label}) -> {replacement}")
+        result.append(dict(word, replacement=replacement, start=word["start"] - start_time, end=word["end"] - start_time))
+    return result or None
+
 def caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=None):
     """The letter-shape mask when delogo_engine=mask, else None. Says so when
     it has to fall back to the normal delogo blur."""
@@ -2686,6 +2951,29 @@ def delogo_box_from_filter(overlay):
     match = re.search(r"delogo=x=(\d+):y=(\d+):w=(\d+):h=(\d+)", overlay)
     return tuple(map(int, match.groups())) if match else None
 
+def split_filter_chain(chain):
+    """Split a -vf chain on its own commas only - not on escaped ones
+    (enable='between(t\\,1\\,2)') or ones inside quotes."""
+    parts, current, quoted, escaped = [], [], False, False
+    for ch in chain or "":
+        if escaped:
+            current.append(ch)
+            escaped = False
+        elif ch == "\\":
+            current.append(ch)
+            escaped = True
+        elif ch == "'":
+            current.append(ch)
+            quoted = not quoted
+        elif ch == "," and not quoted:
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    if current or parts:
+        parts.append("".join(current))
+    return parts
+
 def _is_caption_removal(part):
     """True for the filter that clears the source caption: delogo (box blur)
     or removelogo (delogo_engine=mask's letter shape)."""
@@ -2693,14 +2981,14 @@ def _is_caption_removal(part):
 
 def without_delogo(overlay):
     """Keep drawtext filters after an inpainting backend removed the caption."""
-    return ",".join(part for part in (overlay or "").split(",") if not _is_caption_removal(part)) or None
+    return ",".join(part for part in split_filter_chain(overlay) if not _is_caption_removal(part)) or None
 
 def delogo_only(overlay):
     """Just the delogo part of the overlay. delogo has no clock, so it can run
     on the source frames before RIFE: RIFE then never synthesises frames from
     the source caption, and nothing is left to smear past the box. The
     time-based drawtext/fade filters stay in output_vf (after RIFE)."""
-    return ",".join(part for part in (overlay or "").split(",") if _is_caption_removal(part)) or None
+    return ",".join(part for part in split_filter_chain(overlay) if _is_caption_removal(part)) or None
 
 def detect_delogo_occlusion(source, box, start_time, end_time, samples=5):
     """Cheap foreground test for the flat-background SL caption region.
@@ -2767,7 +3055,7 @@ def shrink_box_for_inpaint(box, config):
     new_w, new_h = max(1, w - width_pad), max(1, h - height_pad)
     return (x + (w - new_w) // 2, y + (h - new_h) // 2, new_w, new_h)
 
-def extract_verse(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, remote=False, source_labels=None, kept_segments=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None):
+def extract_verse(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, remote=False, source_labels=None, kept_segments=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None, words_context=None):
     """Single-pass: trim + overlay + (for framerate/minterpolate) the fps
     filter all happen in ONE ffmpeg encode, straight from `source`. Used to
     be two full lossy re-encode generations (extract-with-overlay, then a
@@ -2790,7 +3078,13 @@ def extract_verse(source, output_file, start_time, end_time, book_name, chapter,
     detected_box = detect_caption_box(source, start_time, end_time, config) if wants_overlay(lang, config) else None
     letter_line = detect_letter_line(source, start_time, end_time, detected_box, config) if letter_headings and detected_box else None
     caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=letter_line)
-    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask, letter_line=letter_line, letter_headings=letter_headings)
+    screen_words = None
+    if words_context:
+        if kept_segments and len(kept_segments) > 1:
+            print(COLOR.yellow("(replace_words is not used with trim_mid_transitions yet; names in the picture are left as they are)"))
+        else:
+            screen_words = screen_word_replacements(source, start_time, end_time, verse_windows, detected_box, letter_line, words_context, config)
+    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask, letter_line=letter_line, letter_headings=letter_headings, screen_words=screen_words)
     engine = effective_interpolation_engine(config)
     duration = end_time - start_time
     segments = kept_segments or [(0.0, duration)]
@@ -3130,7 +3424,7 @@ def encode_rife_frame_sections(source, output_file, sections, target_fps, config
         output_duration = sum((end - start) / (speed or 1.0) for start, end, speed, _ in sections)
         run_ffmpeg(cmd, duration=output_duration)
 
-def extract_verse_sections(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, mode, boundaries, speed, source_labels=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None):
+def extract_verse_sections(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, mode, boundaries, speed, source_labels=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None, words_context=None):
     """--slow/--fast: split the verse window at `boundaries` (seconds,
     relative to the verse's own start) into alternating normal/retimed
     sections at `speed` - ported from the standalone ffslow/fffast tools'
@@ -3147,6 +3441,8 @@ def extract_verse_sections(source, output_file, start_time, end_time, book_name,
     detected_box = detect_caption_box(source, start_time, end_time, config)
     letter_line = detect_letter_line(source, start_time, end_time, detected_box, config) if letter_headings and detected_box else None
     caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=letter_line)
+    if words_context:
+        print(COLOR.yellow("(replace_words is not used with --slow/--fast yet; names in the picture are left as they are)"))
     overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask, letter_line=letter_line, letter_headings=letter_headings)
     engine = effective_interpolation_engine(config)
     smooth_slow = str(config.get("smooth_slow_motion", "true")).lower() in ("true", "1", "yes", "on")
@@ -4047,6 +4343,25 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
     if str(config.get("letter_line", DEFAULT_CONFIG["letter_line"])).strip().lower() != "false" and (book_num, chapter) in ACROSTIC_CHAPTERS and wants_overlay(lang, config):
         heading_lang = (str(config.get("book_name_language", "") or "").strip() or str(config.get("api_language", "E")).split(",")[0]).strip().upper()
         letter_headings = letter_headings_for(heading_lang, book_num, chapter, state, config)
+    words_context = None
+    if str(config.get("replace_words", DEFAULT_CONFIG["replace_words"])).strip().lower() == "true" and wants_overlay(lang, config):
+        ref_map = parse_kv_config(config.get("sign_lang_ref_language", DEFAULT_CONFIG["sign_lang_ref_language"]))
+        source_iso = ref_map.get(lang.upper())
+        source_code = jw_code_for_locale(source_iso) if source_iso else None
+        target_code = (str(config.get("book_name_language", "") or "").strip() or str(config.get("api_language", "E")).split(",")[0]).strip().upper()
+        if not source_code:
+            print(COLOR.yellow(f"(replace_words: add {lang.upper()}=<language> to sign_lang_ref_language so slverse knows which language the words in the picture are written in)"))
+        elif source_code != target_code:
+            book = glossary()
+            for word, replacement_text in words_lib.parse_words_arg(getattr(args, "words", None)):
+                book.set(word, replacement_text, source_code, target_code)
+            if getattr(args, "words", None):
+                book.save()
+            words_context = {
+                "source": source_code, "target": target_code, "tess_lang": tesseract_language(source_iso),
+                "source_texts": chapter_verse_texts(source_code, book_num, chapter, state, config),
+                "target_texts": chapter_verse_texts(target_code, book_num, chapter, state, config),
+            }
     verses_str = format_verses_label(valid_verses)
     head_extended = bool(end_probe is not None and end_probe.head_applied())
     verse_windows = verse_reference_windows(lang, book_num, chapter, valid_verses, start_time, end_time, head_extended=head_extended)
@@ -4152,9 +4467,9 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
 
     if extract_mode == "onthefly":
         if mode:
-            extract_verse_sections(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
+            extract_verse_sections(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings, words_context=words_context)
         else:
-            extract_verse(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, remote=True, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
+            extract_verse(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, remote=True, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings, words_context=words_context)
     else:
         # 'segment' fetches just this verse window on a miss; 'cache'
         # additionally pulls the whole chapter on a miss. Either way,
@@ -4175,9 +4490,9 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
             output_fade_outs = remap_fade_outs(measured_fades, chapter_timeline)
         with cache_in_use(cached_artifact) if cached_artifact else contextlib.nullcontext():
             if mode:
-                extract_verse_sections(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
+                extract_verse_sections(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings, words_context=words_context)
             else:
-                extract_verse(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, remote=cached_artifact is None, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
+                extract_verse(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, remote=cached_artifact is None, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings, words_context=words_context)
 
         if cached_artifact and config.get("cache_policy") == "delete_after_use":
             cached_artifact.unlink(missing_ok=True)
@@ -4208,7 +4523,7 @@ PROVENANCE_SETTING_KEYS = (
     "interpolate", "interpolation_engine", "interpolation_target_fps",
     "rife_scene_detection", "rife_cadence_detection", "smooth_slow_motion",
     "hardware_encoder", "video_codec", "video_crf", "video_preset",
-    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples", "caption_fade_detection", "letter_line",
+    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples", "caption_fade_detection", "letter_line", "replace_words",
     "delogo_width_pad", "delogo_height_pad", "delogo_mask_grow", "default_target_lang", "sign_lang_ref_language",
     "show_source_lang_label", "fade_in_chapter_open", "overlay_x", "overlay_y", "overlay_fontsize", "overlay_alpha",
     "overlay_source_label_alpha", "font_family", "font_weight_main", "font_weight_estimator",
@@ -4707,6 +5022,35 @@ def cmd_find(args, config):
                     )
             save_state(state)
 
+def cmd_words(args):
+    """slverse words list | set S>VT Jacob Gia-cốp | remove S>VT Jacob"""
+    book = glossary()
+    if args.action == "list":
+        rows = list(book.items())
+        if not rows:
+            print("No saved replacements yet. Add one with: slverse words set S>VT Jacob Gia-cốp")
+        for pair, word, value in rows:
+            print(f"{pair}\t{word}\t{value}")
+        return 0
+    if not args.pair or ">" not in args.pair or not args.word:
+        print("Usage: slverse words set SOURCE>TARGET WORD REPLACEMENT  |  slverse words remove SOURCE>TARGET WORD")
+        return 2
+    source, target = (part.strip().upper() for part in args.pair.split(">", 1))
+    if args.action == "set":
+        if not args.replacement:
+            print("Give the replacement too, e.g.: slverse words set S>VT Jacob Gia-cốp")
+            return 2
+        book.set(args.word, args.replacement, source, target)
+        book.save()
+        print(f"{source}>{target}: {args.word} -> {args.replacement}")
+        return 0
+    if book.remove(args.word, source, target):
+        book.save()
+        print(f"{source}>{target}: {args.word} removed")
+        return 0
+    print(f"{source}>{target}: no saved replacement for {args.word}")
+    return 1
+
 def cmd_cache(args, config):
     state = get_state()
     cache_dir = Path(config["cache_dir"])
@@ -4878,6 +5222,7 @@ def build_parser():
     p_extract.add_argument("reference", nargs="+", help="Bible reference (e.g., Rev 13:1, 2; quoting is optional)")
     p_extract.add_argument("-f", "--write", action="store_true", help="Encode and save the output file. Default is preview-only: play the verse with its overlay (delogo box shown, not applied) and write nothing.")
     p_extract.add_argument("-o", "--output", help="Output media filename; implies --write (one language only)")
+    p_extract.add_argument("--words", metavar="WORD=REPLACEMENT,...", help="replace_words: fix or add replacements, e.g. \"Jacob=Gia-cốp, Rubén=Ru-bên\" (kept for next time; an empty replacement forgets one)")
     p_extract.add_argument("-q", "--quiet", action="store_true", help="Suppress source/cache status lines (progress and errors still show)")
     p_extract.add_argument("-m", "--play", action="store_true", help="With --write, also play the finished file via mpv. Without --write, preview via mpv instead of ffplay.")
     p_extract.add_argument("-i", "--interpolate", action=argparse.BooleanOptionalAction, default=None, help="Force interpolation on or off for this run")
@@ -4926,6 +5271,12 @@ def build_parser():
     find_sync.add_argument("--auto-sync", dest="auto_sync_override", action="store_true")
     find_sync.add_argument("--no-auto-sync", dest="no_auto_sync", action="store_true")
     add_generic_config_overrides(p_find)
+
+    p_words = subparsers.add_parser("words", help="Show or change the replacements replace_words keeps (per language pair)")
+    p_words.add_argument("action", choices=["list", "set", "remove"])
+    p_words.add_argument("pair", nargs="?", help="Language pair as SOURCE>TARGET jw.org codes, e.g. S>VT (set/remove)")
+    p_words.add_argument("word", nargs="?", help="The word as shown in the video (set/remove)")
+    p_words.add_argument("replacement", nargs="?", help="What to show instead (set)")
 
     p_cache = subparsers.add_parser("cache", help="Manage cache")
     p_cache.add_argument("action", choices=["clean", "list", "trim"])
@@ -5035,6 +5386,8 @@ def main():
         resolve_find_reference(parser, args)
         maybe_auto_sync(args, config)
         cmd_find(args, config)
+    elif args.command == "words":
+        return cmd_words(args)
     elif args.command == "cache":
         cmd_cache(args, config)
     elif args.command == "inspect":

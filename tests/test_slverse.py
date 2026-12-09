@@ -3634,3 +3634,86 @@ class SlverseLetterLineTest(unittest.TestCase):
         self.assertIn("letter_line", self.slverse.BOOLEAN_CONFIG_KEYS)
         self.assertIn("letter_line", self.slverse.PROVENANCE_SETTING_KEYS)
         self.assertIn((25, 1), self.slverse.ACROSTIC_CHAPTERS)
+
+
+class SlverseScreenWordsTest(unittest.TestCase):
+    """replace_words: names shown as text in the picture."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+        cls.words = cls.slverse.words_lib
+
+    SOURCE = "Estos son los nombres de los hijos de Israel que entraron en Egipto con Jacob, cada uno con su familia: Rubén, Simeón, Leví y Judá."
+    TARGET = "Đây là tên các con trai của Y-sơ-ra-ên đã đến Ai Cập cùng Gia-cốp, mỗi người với gia đình mình: Ru-bên, Si-mê-ôn, Lê-vi và Giu-đa."
+
+    def test_names_are_paired_without_ai(self) -> None:
+        expected = {"Jacob": "Gia-cốp", "Rubén": "Ru-bên", "Simeón": "Si-mê-ôn", "Judá": "Giu-đa", "Egipto": "Ai Cập", "Israel": "Y-sơ-ra-ên"}
+        for word, replacement in expected.items():
+            self.assertEqual(self.words.replacement(word, self.SOURCE, self.TARGET), replacement, word)
+        self.assertEqual(self.words.replacement("46", self.SOURCE, self.TARGET), "46")
+        self.assertEqual(self.words.replacement("Rubén Simeón", self.SOURCE, self.TARGET), "Ru-bên Si-mê-ôn")
+
+    def test_ocr_reading_is_corrected_from_the_verse(self) -> None:
+        self.assertEqual(self.words.best_match("Jac0b", self.SOURCE)[0], "Jacob")
+        self.assertEqual(self.words.best_match("Simeon", self.SOURCE)[0], "Simeón")
+        self.assertEqual(self.words.best_match("Xyzzy", self.SOURCE)[0], "Xyzzy")
+
+    def test_tesseract_tsv_lines(self) -> None:
+        tsv = "\n".join([
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext",
+            "5\t1\t1\t1\t1\t1\t85\t600\t60\t30\t96\tRubén",
+            "5\t1\t1\t1\t1\t2\t150\t600\t70\t30\t94\tSimeón",
+            "5\t1\t2\t1\t1\t1\t900\t600\t20\t30\t20\t~",
+        ])
+        self.assertEqual(self.words.parse_tesseract_tsv(tsv), [("Rubén Simeón", (85, 600, 135, 30), 95.0)])
+
+    def test_glossary_round_trip_and_words_argument(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            book = self.words.Glossary(Path(tmp) / "words.json")
+            for word, value in self.words.parse_words_arg("Jacob=Gia-cốp; Rubén = Ru-bên"):
+                book.set(word, value, "s", "vt")
+            book.save()
+            again = self.words.Glossary(Path(tmp) / "words.json")
+            self.assertEqual(again.lookup("JACOB", "S", "VT"), "Gia-cốp")
+            self.assertEqual(again.lookup("Ruben", "S", "VT"), "Ru-bên")
+            self.assertTrue(again.remove("Jacob", "S", "VT"))
+            self.assertIsNone(again.lookup("Jacob", "S", "VT"))
+
+    def test_verse_html_is_plain_text(self) -> None:
+        content = '<span class="verseNum">8</span> Estos son<a class="footnoteLink" href="#">*</a> los hijos de Is′ra·el<a class="xrefLink">+</a>&nbsp;y'
+        self.assertEqual(self.words.plain_verse_html(content), "Estos son los hijos de Is′ra·el y")
+
+    def test_filter_chain_split_keeps_escaped_commas(self) -> None:
+        chain = "removelogo=f='/a.pgm',removelogo=f='/b.pgm':enable='between(t\\,1\\,2)',drawtext=text='a,b':enable='between(t\\,0\\,1)'"
+        self.assertEqual(self.slverse.delogo_only(chain), "removelogo=f='/a.pgm',removelogo=f='/b.pgm':enable='between(t\\,1\\,2)'")
+        self.assertEqual(self.slverse.without_delogo(chain), "drawtext=text='a,b':enable='between(t\\,0\\,1)'")
+
+    def test_overlay_removes_and_redraws_each_word_while_it_shows(self) -> None:
+        sv = load_script_module("slverse")
+        sv.resolve_font_paths = lambda config: (None, None)
+        sv.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+        cfg = dict(sv.DEFAULT_CONFIG, default_target_lang="FSL")
+        word = {"replacement": "Gia-cốp", "box": (80, 590, 140, 50), "text_box": (85, 596, 120, 30), "start": 1.2, "end": 3.4, "mask": "/tmp/w.pgm", "color": "0xEEEEEE", "text": "Jacob"}
+        overlay = sv.build_overlay_filter("BVL", "Sáng-thế", 46, [(8, 0.0, 5.0)], cfg, show_box=False, detected_caption_box=(100, 57, 200, 26), screen_words=[word])
+        self.assertIn("removelogo=f='/tmp/w.pgm':enable='between(t\\,1.200\\,3.400)'", sv.delogo_only(overlay))
+        self.assertIn("drawtext=text='Gia-cốp'", overlay)
+        self.assertIn("fontcolor=0xEEEEEE", overlay)
+        self.assertIn("fontsize=40", overlay)
+
+    def test_words_command(self) -> None:
+        sv = load_script_module("slverse")
+        with tempfile.TemporaryDirectory() as tmp:
+            sv.CONFIG_DIR = Path(tmp)
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="set", pair="S>VT", word="Jacob", replacement="Gia-cốp")), 0)
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="list", pair=None, word=None, replacement=None)), 0)
+                self.assertEqual(sv.cmd_words(argparse.Namespace(action="remove", pair="S>VT", word="Jacob", replacement=None)), 0)
+            self.assertIn("S>VT\tjacob\tGia-cốp", out.getvalue())
+
+    def test_setting_is_off_by_default_and_known(self) -> None:
+        self.assertEqual(self.slverse.DEFAULT_CONFIG["replace_words"], "false")
+        self.assertIn("replace_words", self.slverse.BOOLEAN_CONFIG_KEYS)
+        self.assertIn("replace_words", self.slverse.PROVENANCE_SETTING_KEYS)
+        self.assertEqual(self.slverse.jw_code_for_locale("es"), "S")
