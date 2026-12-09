@@ -142,6 +142,7 @@ DEFAULT_CONFIG = {
     "overlay_alpha": "0.66",
     "overlay_source_label_alpha": "0.5",  # small "which SL is this" label under the reference
     "caption_detection": "true",  # measure the burned-in caption from small sampled frame crops; proxy font remains the confidence fallback
+    "letter_line": "true",  # acrostic chapters (Psalm 119, Lamentations 1-4, ...): replace the video's Hebrew letter line ("א [Aleph]") with the one the book-name language's Bible prints ("א [A-lép]")
     "caption_fade_detection": "true",  # measure how the source caption really fades during a transition and follow it; off = the fixed down/hold/up thirds
     "caption_detection_samples": "3",  # majority-voted interior frames; local segment analysis is normally well under one second
     "delogo_width_pad": "2",   # small antialiasing margin beyond the dynamically measured source-label proxy
@@ -186,7 +187,7 @@ CONFIG_CHOICES = {
 BOOLEAN_CONFIG_KEYS = {
     "interpolate", "smooth_slow_motion", "auto_sync", "auto_sync_background", "trim_end_transition",
     "trim_mid_transitions", "show_source_lang_label", "fade_in_chapter_open", "mpv_show_osc",
-    "caption_detection", "caption_fade_detection", "rife_scene_detection", "rife_cadence_detection",
+    "caption_detection", "caption_fade_detection", "letter_line", "rife_scene_detection", "rife_cadence_detection",
 }
 
 def validate_config_value(key, value):
@@ -265,6 +266,7 @@ CONFIG_HELP = {
     "overlay_source_label_alpha": "Source-SL label opacity (0-1), when show_source_lang_label is true",
     "caption_detection": "Measure the source caption from sampled video pixels before falling back to proxy-font sizing",
     "caption_detection_samples": "Interior frames sampled for caption measurement (1-9; default 3)",
+    "letter_line": "In acrostic chapters, replace the video's Hebrew letter line with the one the book-name language's Bible prints",
     "caption_fade_detection": "Measure how the source caption fades in each transition and make the new reference follow it (local sources; falls back to the fixed fade)",
     "delogo_width_pad": "Extra px of delogo box width beyond the auto-measured source caption",
     "delogo_height_pad": "Extra px of delogo box height beyond the auto-measured source caption",
@@ -777,6 +779,91 @@ def get_bible_metadata(lang_code, state=None, config=None):
         # ever happens for a language you actually use.
         return None
     return fetch_json(url)
+
+# Chapters whose stanzas start with a Hebrew letter line ("א [Aleph]").
+ACROSTIC_CHAPTERS = {
+    (19, 9), (19, 10), (19, 25), (19, 34), (19, 37), (19, 111), (19, 112), (19, 119), (19, 145),
+    (20, 31), (25, 1), (25, 2), (25, 3), (25, 4),
+}
+HEBREW_FONT_FAMILY = "Noto Sans Hebrew"
+
+def bible_data_api_url(lang_code, state=None, config=None):
+    """The language's verse-range data API (.../json/data/), next to the
+    Books JSON get_bible_metadata reads."""
+    if lang_code.upper() == "E":
+        return "https://www.jw.org/en/library/bible/study-bible/books/json/data/"
+    overrides = parse_kv_config(config.get("bible_book_path_overrides", DEFAULT_CONFIG["bible_book_path_overrides"])) if config is not None else {}
+    locale_entry = load_jwlangs().get(lang_code.upper())
+    locale = locale_entry[0].lower() if locale_entry else lang_code.lower()
+    override_path = overrides.get(lang_code.upper())
+    if override_path:
+        return f"https://www.jw.org/{locale}/{override_path}/json/data/"
+    books = bible_book_json_url(locale, state)
+    return books + "data/" if books else None
+
+def parse_letter_headings(html, book_num, chapter):
+    """verse -> "א [A-lép]" from a jw.org Bible chapter page: each heading
+    belongs to the first verse anchor (id="v19119001") after it."""
+    text = re.sub(r'<[^>]*\bid="v(\d{8})[^"]*"[^>]*>', r" §\1§ ", html)
+    text = re.sub(r"<[^>]+>", " ", text)
+    import html as html_lib
+    text = html_lib.unescape(text).replace("\xa0", " ")
+    headings, pending = {}, None
+    chapter_id = book_num * 1000 + chapter
+    for match in re.finditer(r"([\u05D0-\u05EA])\s*\[([^\]]{1,20})\]|§(\d{8})§", text):
+        if match.group(1):
+            pending = f"{match.group(1)} [{match.group(2).strip()}]"
+        elif pending:
+            number = int(match.group(3))
+            if number // 1000 == chapter_id:
+                headings[number % 1000] = pending
+                pending = None
+    return headings
+
+def letter_headings_for(lang_code, book_num, chapter, state=None, config=None):
+    """verse -> letter line for every verse of an acrostic chapter (the
+    stanza heading at or before it), as `lang_code`'s Bible prints it.
+    Empty for other chapters, or when jw.org has none / can't be reached.
+    Kept in state once found."""
+    if (book_num, chapter) not in ACROSTIC_CHAPTERS or not lang_code:
+        return {}
+    key = f"{book_num}_{chapter}"
+    cache = state.setdefault("_letter_headings", {}).setdefault(lang_code.upper(), {}) if state is not None else {}
+    headings = {int(verse): text for verse, text in cache.get(key, {}).items()}
+    if not headings:
+        base = bible_data_api_url(lang_code, state, config)
+        verse_id = book_num * 1000000 + chapter * 1000 + 1
+        data = fetch_json(f"{base}{verse_id}-{verse_id}") if base else None
+        ranges = (data or {}).get("ranges") or {}
+        link = next(iter(ranges.values()), {}).get("link", "") if ranges else ""
+        link = link.split("#")[0]
+        if link.startswith("/"):
+            link = "https://www.jw.org" + link
+        html = fetch_text(link) if link else None
+        headings = parse_letter_headings(html, book_num, chapter) if html else {}
+        if headings:
+            cache[key] = {str(verse): text for verse, text in headings.items()}
+    if not headings:
+        return {}
+    starts = sorted(headings)
+    last_verse = max(starts) + 200
+    by_verse = {}
+    for verse in range(starts[0], last_verse):
+        stanza = max(start for start in starts if start <= verse)
+        by_verse[verse] = headings[stanza]
+    return by_verse
+
+def ensure_hebrew_font():
+    """Noto Sans Hebrew (for the letter itself; the rest of the line uses
+    the main font), downloaded once like the main fonts."""
+    path = FONT_DIR / "noto-sans-hebrew-600.ttf"
+    if path.exists():
+        return path
+    url = google_fonts_ttf_url(HEBREW_FONT_FAMILY, "600")
+    if not url:
+        return None
+    FONT_DIR.mkdir(parents=True, exist_ok=True)
+    return path if download_file(url, path) else None
 
 def list_all_sign_languages():
     data = fetch_json("https://data.jw-api.org/mediator/v1/languages/E/all")
@@ -1476,7 +1563,7 @@ def wants_overlay(lang, config):
 # can open on up to the whole intro; the ramp is capped so it stays a fade.
 CHAPTER_OPEN_FADE_SECONDS = 1.5
 
-def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None, caption_mask=None):
+def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None, caption_mask=None, letter_line=None, letter_headings=None):
     """delogo (blur out the source video's own burned-in reference caption)
     + one drawtext per entry in `verse_windows` (each gated to its own
     `enable='between(t,...)'` span, so a multi-verse clip's reference
@@ -1528,6 +1615,12 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
     those pixels instead of delogo blurring the whole box, so the backdrop and
     a signer's hand beside the letters stay sharp. Preview (show_box) keeps the
     visible delogo box.
+
+    letter_line / letter_headings (acrostic chapters): where the video shows
+    its Hebrew letter line, and verse -> the line this Bible prints ("א
+    [A-lép]"). The old line is removed with the caption and the new one is
+    drawn in its place, per verse window; the SL label then moves one line
+    further down.
     """
     if not wants_overlay(lang, config):
         return None
@@ -1662,6 +1755,13 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             # measurement that could itself run short.
             delogo = f"delogo=x={x - ESTIMATOR_MARGIN}:y={y - ESTIMATOR_MARGIN}:w={w + ESTIMATOR_MARGIN * 2 + width_pad}:h={h + ESTIMATOR_MARGIN + height_pad}:show={show}"
         filters.append(delogo)
+        letter_line_y = None
+        if letter_line and letter_headings:
+            lx, ly, lw, lh = letter_line
+            if not (caption_mask and not show_box):
+                filters.append(f"delogo=x={max(0, lx - width_pad)}:y={max(0, ly - height_pad)}:w={lw + width_pad * 2}:h={lh + height_pad * 2}:show={show}")
+            # Same offset between drawn and measured top as the caption's.
+            letter_line_y = ly - (source_y - y)
         # One drawtext per verse window, each confined to its own span via
         # `enable` - see verse_reference_windows/build_overlay_filter's
         # docstring. A single-verse clip is just one window covering the
@@ -1694,6 +1794,9 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             # Only the first window can open on the chapter intro (head_fade).
             verse_alpha = with_head(fading_alpha(alpha), win_start) if i == 0 else fading_alpha(alpha)
             filters.append(f"drawtext=text='{esc(text)}'{font_arg}:fontcolor=white:fontsize={fontsize}:x={x}:y={y}:alpha='{verse_alpha}'{enable}")
+            heading = letter_headings.get(int(label)) if letter_line_y is not None and str(label).isdigit() else None
+            if heading:
+                filters.extend(letter_line_filters(heading, x, letter_line_y, fontsize, font_arg, verse_alpha, enable, esc))
 
     if show_label:
         # A dedicated line-height, not `h`: `h` is the caption's tight glyph
@@ -1706,6 +1809,10 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
         # spacing visually consistent whether or not caption_detection
         # found a confident box.
         label_y = source_y + round(fontsize * 1.3) - 5
+        if not skip_reference and letter_line and letter_headings:
+            # Below the letter line, at the same spacing (citation, letter
+            # line and SL code evenly spaced, left-aligned).
+            label_y = letter_line[1] - (source_y - y) + round(fontsize * 1.3)
         # The label is on for the whole clip, so its head ramp starts with the
         # first window (the clip's opening window when head_fade is set).
         label_start = verse_windows[0][1] if verse_windows else 0.0
@@ -1713,6 +1820,26 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
         filters.append(drawtext_ll)
 
     return ",".join(filters) if filters else None
+
+def letter_line_filters(heading, x, y, fontsize, font_arg, alpha, enable, esc):
+    """drawtext filters for "א [A-lép]": the Hebrew letter in Noto Sans
+    Hebrew (the main fonts have no Hebrew), the rest in the main font right
+    after it. Without the Hebrew font only the bracketed name is drawn."""
+    letter, _, name = heading.partition(" ")
+    hebrew_font = ensure_hebrew_font()
+    # Two drawtexts, two fonts: put both on one baseline (drawtext's own y is
+    # the top of each text's tallest glyph, which differs). 0.79 em is where
+    # the bracketed name's top sat before, so the line does not move.
+    baseline = y + round(fontsize * 0.79)
+    y = f"{baseline}-max_glyph_a"
+    parts = []
+    name_x = x
+    if hebrew_font:
+        parts.append(f"drawtext=text='{esc(letter)}':fontfile='{hebrew_font}':fontcolor=white:fontsize={fontsize}:x={x}:y='{y}':alpha='{alpha}'{enable}")
+        letter_width = measure_text_size(letter, hebrew_font, fontsize)[0]
+        name_x = x + letter_width + round(fontsize * 0.3)
+    parts.append(f"drawtext=text='{esc(name)}'{font_arg}:fontcolor=white:fontsize={fontsize}:x={name_x}:y='{y}':alpha='{alpha}'{enable}")
+    return parts
 
 def _caption_box_from_rgb(raw, crop, expected_x, expected_y):
     """Find near-white caption glyphs in one small RGB24 crop.
@@ -2284,7 +2411,7 @@ def probe_video_size(source):
         return None
     return (width, height) if width > 0 and height > 0 else None
 
-def detect_caption_mask(source, start_time, end_time, box, config):
+def detect_caption_mask(source, start_time, end_time, box, config, extra_box=None):
     """Learn the source caption's letter shape for delogo_engine=mask.
 
     Samples small crops round the detected caption box every
@@ -2302,6 +2429,12 @@ def detect_caption_mask(source, start_time, end_time, box, config):
         return None
     frame_width, frame_height = frame_size
     x, y, w, h = box
+    area = w * h
+    if extra_box:
+        # The letter line under the caption is removed with it.
+        ex, ey, ew, eh = extra_box
+        x, y, w, h = min(x, ex), min(y, ey), max(x + w, ex + ew) - min(x, ex), max(y + h, ey + eh) - min(y, ey)
+        area += ew * eh
     left, top = max(0, x - CAPTION_MASK_MARGIN_X), max(0, y - CAPTION_MASK_MARGIN_Y)
     right, bottom = min(frame_width, x + w + CAPTION_MASK_MARGIN_X), min(frame_height, y + h + CAPTION_MASK_MARGIN_Y)
     width, height = right - left, bottom - top
@@ -2313,7 +2446,7 @@ def detect_caption_mask(source, start_time, end_time, box, config):
         stat = os.stat(source)
     except OSError:
         return None
-    key = hashlib.sha1(f"v1|{Path(source).resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{start_time:.3f}|{end_time:.3f}|{box}|{grow}".encode()).hexdigest()[:20]
+    key = hashlib.sha1(f"v1|{Path(source).resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{start_time:.3f}|{end_time:.3f}|{box}|{extra_box}|{grow}".encode()).hexdigest()[:20]
     mask_path = Path(tempfile.gettempdir()) / "slverse-masks" / f"{key}.pgm"
     if mask_path.exists():
         return mask_path
@@ -2336,16 +2469,67 @@ def detect_caption_mask(source, start_time, end_time, box, config):
     mask = _steady_glyph_mask(frames, width * height)
     letters = sum(mask)
     # Letters fill part of their box, never none of it and never all of it.
-    if letters < max(20, w * h * 0.03) or letters > w * h * 0.8:
+    if letters < max(20, area * 0.03) or letters > area * 0.8:
         return None
     return write_pgm_mask(mask_path, frame_size, (left, top, width, height), _grow_mask(mask, width, height, grow))
 
-def caption_mask_for(source, start_time, end_time, detected_box, lang, config):
+def detect_letter_line(source, start_time, end_time, box, config):
+    """The video's Hebrew letter line under the caption, as (x, y, w, h), or
+    None. Glyph-like pixels steady over two samples in a row (like
+    detect_caption_mask), in a band just below the caption box."""
+    if not box or end_time <= start_time or str(source).lower().startswith(("http://", "https://")):
+        return None
+    x, y, w, h = box
+    left, top = max(0, x - 20), y + h + 2
+    width, height = 420, max(16, round(h * 2.2))
+    edge = min(0.15, (end_time - start_time) / 4)
+    first, last = start_time + edge, end_time - edge
+    count = max(3, min(12, int((last - first) / 0.5) + 1))
+    times = [first + (last - first) * index / (count - 1) for index in range(count)]
+
+    def sample(timestamp):
+        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        try:
+            raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+        except Exception:
+            return None
+        return _glyph_pixels(raw, width, height)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, count)) as pool:
+        frames = list(pool.map(sample, times))
+    if sum(frame is not None for frame in frames) < 2:
+        return None
+    mask = _steady_glyph_mask(frames, width * height)
+    rows = [row for row in range(height) if sum(mask[row * width:(row + 1) * width]) >= 4]
+    runs = []
+    for row in rows:
+        if not runs or row > runs[-1][-1] + 2:
+            runs.append([row])
+        else:
+            runs[-1].append(row)
+    plausible = [run for run in runs if 8 <= run[-1] - run[0] + 1 <= 50]
+    if not plausible:
+        return None
+    y0, y1 = plausible[0][0], plausible[0][-1]
+    occupied = [col for col in range(width) if any(mask[row * width + col] for row in range(y0, y1 + 1))]
+    starts = [col for col in occupied if col <= 60]
+    if not starts:
+        return None
+    x0 = x1 = min(starts)
+    for col in (col for col in occupied if col >= x0):
+        if col - x1 > 32:
+            break
+        x1 = col
+    if x1 - x0 < 12:
+        return None
+    return left + x0, top + y0, x1 - x0 + 1, y1 - y0 + 1
+
+def caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=None):
     """The letter-shape mask when delogo_engine=mask, else None. Says so when
     it has to fall back to the normal delogo blur."""
     if str(config.get("delogo_engine", "blur")).lower() != "mask" or not wants_overlay(lang, config):
         return None
-    mask = detect_caption_mask(source, start_time, end_time, detected_box, config) if detected_box else None
+    mask = detect_caption_mask(source, start_time, end_time, detected_box, config, extra_box=letter_line) if detected_box else None
     if mask is None:
         print(COLOR.yellow("(could not learn the source caption's letter shape; using the normal delogo blur)"))
     return mask
@@ -2583,7 +2767,7 @@ def shrink_box_for_inpaint(box, config):
     new_w, new_h = max(1, w - width_pad), max(1, h - height_pad)
     return (x + (w - new_w) // 2, y + (h - new_h) // 2, new_w, new_h)
 
-def extract_verse(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, remote=False, source_labels=None, kept_segments=None, fade_outs=None, metadata_args=None, head_fade=None):
+def extract_verse(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, remote=False, source_labels=None, kept_segments=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None):
     """Single-pass: trim + overlay + (for framerate/minterpolate) the fps
     filter all happen in ONE ffmpeg encode, straight from `source`. Used to
     be two full lossy re-encode generations (extract-with-overlay, then a
@@ -2604,8 +2788,9 @@ def extract_verse(source, output_file, start_time, end_time, book_name, chapter,
     with the rife engine here - ffrife owns its own PNG extraction and
     doesn't know about kept_segments."""
     detected_box = detect_caption_box(source, start_time, end_time, config) if wants_overlay(lang, config) else None
-    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config)
-    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask)
+    letter_line = detect_letter_line(source, start_time, end_time, detected_box, config) if letter_headings and detected_box else None
+    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=letter_line)
+    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask, letter_line=letter_line, letter_headings=letter_headings)
     engine = effective_interpolation_engine(config)
     duration = end_time - start_time
     segments = kept_segments or [(0.0, duration)]
@@ -2945,7 +3130,7 @@ def encode_rife_frame_sections(source, output_file, sections, target_fps, config
         output_duration = sum((end - start) / (speed or 1.0) for start, end, speed, _ in sections)
         run_ffmpeg(cmd, duration=output_duration)
 
-def extract_verse_sections(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, mode, boundaries, speed, source_labels=None, fade_outs=None, metadata_args=None, head_fade=None):
+def extract_verse_sections(source, output_file, start_time, end_time, book_name, chapter, verse_windows, lang, config, mode, boundaries, speed, source_labels=None, fade_outs=None, metadata_args=None, head_fade=None, letter_headings=None):
     """--slow/--fast: split the verse window at `boundaries` (seconds,
     relative to the verse's own start) into alternating normal/retimed
     sections at `speed` - ported from the standalone ffslow/fffast tools'
@@ -2960,8 +3145,9 @@ def extract_verse_sections(source, output_file, start_time, end_time, book_name,
     real paragraph boundary inside a --slow/--fast range still fades the
     overlay instead of hard-cutting it."""
     detected_box = detect_caption_box(source, start_time, end_time, config)
-    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config)
-    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask)
+    letter_line = detect_letter_line(source, start_time, end_time, detected_box, config) if letter_headings and detected_box else None
+    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config, letter_line=letter_line)
+    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask, letter_line=letter_line, letter_headings=letter_headings)
     engine = effective_interpolation_engine(config)
     smooth_slow = str(config.get("smooth_slow_motion", "true")).lower() in ("true", "1", "yes", "on")
     slow_engine = config.get("interpolation_engine", DEFAULT_CONFIG["interpolation_engine"]) if smooth_slow else engine
@@ -3857,6 +4043,10 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
     # RIFE frame extraction normalizes the trimmed stream to a zero-based
     # timeline, as do concat/filter-complex paths.
     fade_outs = overlay_fade_outs(lang, book_num, chapter, valid_verses, start_time, end_time, config, getattr(args, "keep_end_transition", False), True if getattr(args, "trim_mid_transitions", False) else None)
+    letter_headings = {}
+    if str(config.get("letter_line", DEFAULT_CONFIG["letter_line"])).strip().lower() != "false" and (book_num, chapter) in ACROSTIC_CHAPTERS and wants_overlay(lang, config):
+        heading_lang = (str(config.get("book_name_language", "") or "").strip() or str(config.get("api_language", "E")).split(",")[0]).strip().upper()
+        letter_headings = letter_headings_for(heading_lang, book_num, chapter, state, config)
     verses_str = format_verses_label(valid_verses)
     head_extended = bool(end_probe is not None and end_probe.head_applied())
     verse_windows = verse_reference_windows(lang, book_num, chapter, valid_verses, start_time, end_time, head_extended=head_extended)
@@ -3962,9 +4152,9 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
 
     if extract_mode == "onthefly":
         if mode:
-            extract_verse_sections(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade)
+            extract_verse_sections(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
         else:
-            extract_verse(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, remote=True, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade)
+            extract_verse(url, out_filename, start_time, end_time, book_name, chapter, output_verse_windows, lang, config, remote=True, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
     else:
         # 'segment' fetches just this verse window on a miss; 'cache'
         # additionally pulls the whole chapter on a miss. Either way,
@@ -3985,9 +4175,9 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
             output_fade_outs = remap_fade_outs(measured_fades, chapter_timeline)
         with cache_in_use(cached_artifact) if cached_artifact else contextlib.nullcontext():
             if mode:
-                extract_verse_sections(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade)
+                extract_verse_sections(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
             else:
-                extract_verse(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, remote=cached_artifact is None, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade)
+                extract_verse(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, remote=cached_artifact is None, source_labels=source_labels, kept_segments=kept_segments, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade, letter_headings=letter_headings)
 
         if cached_artifact and config.get("cache_policy") == "delete_after_use":
             cached_artifact.unlink(missing_ok=True)
@@ -4018,7 +4208,7 @@ PROVENANCE_SETTING_KEYS = (
     "interpolate", "interpolation_engine", "interpolation_target_fps",
     "rife_scene_detection", "rife_cadence_detection", "smooth_slow_motion",
     "hardware_encoder", "video_codec", "video_crf", "video_preset",
-    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples", "caption_fade_detection",
+    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples", "caption_fade_detection", "letter_line",
     "delogo_width_pad", "delogo_height_pad", "delogo_mask_grow", "default_target_lang", "sign_lang_ref_language",
     "show_source_lang_label", "fade_in_chapter_open", "overlay_x", "overlay_y", "overlay_fontsize", "overlay_alpha",
     "overlay_source_label_alpha", "font_family", "font_weight_main", "font_weight_estimator",

@@ -3474,7 +3474,7 @@ class SlverseCaptionMaskTest(unittest.TestCase):
 
     def test_caption_mask_for_only_runs_for_mask_engine(self) -> None:
         calls = []
-        self.slverse.detect_caption_mask = lambda *args: calls.append(args) or Path("/tmp/m.pgm")
+        self.slverse.detect_caption_mask = lambda *args, **kwargs: calls.append(args) or Path("/tmp/m.pgm")
         try:
             cfg = self.config(default_target_lang="FSL")
             self.assertIsNone(self.slverse.caption_mask_for("a.mp4", 0, 1, (1, 2, 3, 4), "BVL", cfg))
@@ -3576,3 +3576,61 @@ class SlverseCaptionFadeTest(unittest.TestCase):
         self.assertEqual(self.slverse.measure_caption_fades("https://x/v.mp4", 0, fades, (1, 2, 3, 4), on), fades)
         self.assertEqual(self.slverse.measure_caption_fades("a.mp4", 0, fades, None, on), fades)
         self.assertIn("caption_fade_detection", self.slverse.PROVENANCE_SETTING_KEYS)
+
+
+class SlverseLetterLineTest(unittest.TestCase):
+    """letter_line: replace the Hebrew letter line in acrostic chapters."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse = load_script_module("slverse")
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (20, 30)
+        self.slverse.ensure_hebrew_font = lambda: Path("/fonts/hebrew.ttf")
+
+    PAGE = ('<h3>א [A-lép]</h3><p><span id="v19119001-1">1</span> a <span id="v19119002">2</span> b'
+            '<h3>&#1489; [Bết]</h3><span id="v19119009">9</span> c')
+
+    def test_parse_headings_from_chapter_page(self) -> None:
+        self.assertEqual(self.slverse.parse_letter_headings(self.PAGE, 19, 119), {1: "א [A-lép]", 9: "ב [Bết]"})
+
+    def test_headings_cover_every_verse_and_are_cached(self) -> None:
+        calls = []
+        self.slverse.bible_data_api_url = lambda lang, state=None, config=None: "https://x/data/"
+        self.slverse.fetch_json = lambda url: calls.append(url) or {"ranges": {"r": {"link": "/vi/page#v1"}}}
+        self.slverse.fetch_text = lambda url: calls.append(url) or self.PAGE
+        state = {}
+        headings = self.slverse.letter_headings_for("VT", 19, 119, state)
+        self.assertEqual(headings[8], "א [A-lép]")
+        self.assertEqual(headings[10], "ב [Bết]")
+        self.assertEqual(calls, ["https://x/data/19119001-19119001", "https://www.jw.org/vi/page"])
+        self.slverse.letter_headings_for("VT", 19, 119, state)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.slverse.letter_headings_for("VT", 19, 23, state), {})
+
+    def test_overlay_draws_new_line_and_moves_label_down(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        overlay = self.slverse.build_overlay_filter("BVL", "Thi-thiên", 119, [(1, 0.0, 4.0)], cfg, show_box=False,
+                                                    detected_caption_box=(100, 57, 200, 26), letter_line=(100, 100, 150, 29),
+                                                    letter_headings={1: "א [A-lép]"})
+        self.assertIn("delogo=x=98:y=98:w=154:h=33", overlay)
+        self.assertIn("text='א':fontfile='/fonts/hebrew.ttf'", overlay)
+        self.assertIn("text='[A-lép]'", overlay)
+        self.assertIn("max_glyph_a", overlay)
+        label_y = int(re.search(r"text='BVL'.*?:y=(\d+)", overlay).group(1))
+        self.assertGreater(label_y, 100)
+
+    def test_no_line_in_video_means_no_new_line(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        overlay = self.slverse.build_overlay_filter("BVL", "Thi-thiên", 119, [(1, 0.0, 4.0)], cfg, show_box=False,
+                                                    detected_caption_box=(100, 57, 200, 26), letter_line=None,
+                                                    letter_headings={1: "א [A-lép]"})
+        self.assertNotIn("A-lép", overlay)
+
+    def test_setting_is_known(self) -> None:
+        self.assertIn("letter_line", self.slverse.BOOLEAN_CONFIG_KEYS)
+        self.assertIn("letter_line", self.slverse.PROVENANCE_SETTING_KEYS)
+        self.assertIn((25, 1), self.slverse.ACROSTIC_CHAPTERS)
