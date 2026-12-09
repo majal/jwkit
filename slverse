@@ -1827,8 +1827,9 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
             wx = (word.get("text_box") or word["box"])[0]
             if middle_size and abs(size - middle_size) <= middle_size * 0.3:
                 size = middle_size
-            # Keep the word's vertical centre where the original's was.
-            baseline = round(wy + wh / 2 - height_em * size / 2 + above_em * size)
+            # On the original's baseline, so a list keeps its even line
+            # spacing whatever accents or tall letters each name has.
+            baseline = word.get("baseline") or round(wy + above_em * size)
             # One drawtext per grey step: the name being signed is white.
             for step_start, step_end, color in word.get("colors") or [(word["start"], word["end"], word.get("color", "white"))]:
                 filters.append(
@@ -2874,12 +2875,30 @@ def _find_screen_words(source, start_time, end_time, blank_boxes, tess_lang, con
         letters = bytearray(union.to_bytes(bw * bh, "big"))
         mask_key = hashlib.sha1(f"w3|{Path(source).resolve()}|{word['box']}|{word_start:.3f}|{grow}|{floor}".encode()).hexdigest()[:20]
         mask_path = write_pgm_mask(Path(tempfile.gettempdir()) / "slverse-masks" / f"{mask_key}.pgm", frame_size, word["box"], _grow_mask(letters, bw, bh, grow))
-        # Size and place of the new word: from its plain (smallest) look.
-        plain = bytearray(min(word["looks"], key=lambda look: look.bit_count()).to_bytes(bw * bh, "big"))
-        rows = [r for r in range(bh) if any(plain[r * bw:(r + 1) * bw])]
-        cols = [c for c in range(bw) if any(plain[r * bw + c] for r in rows)]
-        text_box = (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
-        results.append({"text": word["text"], "box": word["box"], "text_box": text_box, "start": word_start, "end": word_end,
+        # Size and place of the new word: from its usual look. Each look's
+        # baseline is the row most of its letters stand on (the lowest ink of
+        # each column; tails like "J" or "p" are the few that go below); the
+        # look with the middle baseline is the plain one most frames show,
+        # not a highlighted or moving one.
+        def measure(look):
+            shape = look.to_bytes(bw * bh, "big")
+            rows = [r for r in range(bh) if any(shape[r * bw:(r + 1) * bw])]
+            cols = [c for c in range(bw) if any(shape[r * bw + c] for r in rows)]
+            if not rows or not cols:
+                return None
+            bottoms = {}
+            for c in cols:
+                low = max((r for r in rows if shape[r * bw + c]), default=None)
+                if low is not None:
+                    bottoms[low] = bottoms.get(low, 0) + 1
+            common = max(bottoms.values())
+            base_row = max(row for row, n in bottoms.items() if n >= common * 0.6)
+            return by + base_row + 1, (bx + cols[0], by + rows[0], cols[-1] - cols[0] + 1, rows[-1] - rows[0] + 1)
+        measured_looks = sorted((m for m in map(measure, word["looks"]) if m), key=lambda m: m[0])
+        if not measured_looks:
+            continue
+        baseline, text_box = measured_looks[len(measured_looks) // 2]
+        results.append({"text": word["text"], "box": word["box"], "text_box": text_box, "baseline": baseline, "start": word_start, "end": word_end,
                         "mask": mask_path, "colors": colors})
     # Two words in the same place never show at once: the earlier one ends
     # where the later one starts (a list changing at the next verse).
