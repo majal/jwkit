@@ -3523,3 +3523,56 @@ class SlverseBookNameLanguageTest(unittest.TestCase):
 
     def test_setting_is_recorded_for_rebuild(self) -> None:
         self.assertIn("book_name_language", self.slverse.PROVENANCE_SETTING_KEYS)
+
+
+class SlverseCaptionFadeTest(unittest.TestCase):
+    """caption_fade_detection: follow the source caption's measured fade."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+
+    def evaluate(self, expr, t):
+        # the expression as ffmpeg sees it, evaluated in Python
+        text = expr.replace("\\,", ",")
+        def if_(c, a, b): return a if c else b
+        return eval(text.replace("if(", "if_(").replace("lt(", "(lambda x,y: x<y)(").replace("between(", "(lambda x,a,b: a<=x<=b)("), {"if_": if_, "t": t})
+
+    def test_curve_expression_follows_points(self) -> None:
+        expr = self.slverse.curve_alpha_expr([(1.0, 1.0), (1.5, 0.0), (2.0, 1.0)], "1")
+        self.assertAlmostEqual(self.evaluate(expr, 0.5), 1.0)
+        self.assertAlmostEqual(self.evaluate(expr, 1.25), 0.5)
+        self.assertAlmostEqual(self.evaluate(expr, 1.5), 0.0)
+        self.assertAlmostEqual(self.evaluate(expr, 1.75), 0.5)
+        self.assertAlmostEqual(self.evaluate(expr, 3.0), 1.0)
+
+    def test_thin_curve_keeps_corners_only(self) -> None:
+        points = [(i / 10, max(0.0, 1 - i / 5)) for i in range(11)]  # straight down to 0 at 0.5, then flat
+        self.assertEqual(self.slverse._thin_curve(points), [(0.0, 1.0), (0.5, 0.0), (1.0, 0.0)])
+
+    def test_remap_keeps_curve_through_a_slowdown(self) -> None:
+        fades = [(2.0, 3.0, False, [(2.0, 1.0), (2.5, 0.0), (3.0, 1.0)])]
+        out = self.slverse.remap_fade_outs(fades, [(0.0, 2.0, 1.0), (2.0, 4.0, 2.0)])
+        self.assertEqual(out, [(2.0, 4.0, False, [(2.0, 1.0), (3.0, 0.0), (4.0, 1.0)])])
+        self.assertEqual(self.slverse.remap_fade_outs([(2.0, 3.0, True)], [(0.0, 4.0, 1.0)]), [(2.0, 3.0, True)])
+
+    def test_overlay_uses_measured_curve(self) -> None:
+        cfg = dict(self.slverse.DEFAULT_CONFIG, default_target_lang="FSL")
+        fades = [(2.0, 3.0, False, [(2.0, 1.0), (2.4, 0.0), (3.0, 1.0)])]
+        overlay = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 5.0)], cfg, show_box=False, fade_outs=fades)
+        self.assertIn("2.400", overlay)
+        plain = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 5.0)], cfg, show_box=False, fade_outs=[fades[0][:3]])
+        self.assertNotIn("2.400", plain)
+
+    def test_measurement_is_skipped_when_off_or_remote(self) -> None:
+        fades = [(2.0, 3.0, False)]
+        off = dict(self.slverse.DEFAULT_CONFIG, caption_fade_detection="false")
+        self.assertEqual(self.slverse.measure_caption_fades("a.mp4", 0, fades, (1, 2, 3, 4), off), fades)
+        on = dict(self.slverse.DEFAULT_CONFIG)
+        self.assertEqual(self.slverse.measure_caption_fades("https://x/v.mp4", 0, fades, (1, 2, 3, 4), on), fades)
+        self.assertEqual(self.slverse.measure_caption_fades("a.mp4", 0, fades, None, on), fades)
+        self.assertIn("caption_fade_detection", self.slverse.PROVENANCE_SETTING_KEYS)

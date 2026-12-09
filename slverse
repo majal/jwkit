@@ -142,6 +142,7 @@ DEFAULT_CONFIG = {
     "overlay_alpha": "0.66",
     "overlay_source_label_alpha": "0.5",  # small "which SL is this" label under the reference
     "caption_detection": "true",  # measure the burned-in caption from small sampled frame crops; proxy font remains the confidence fallback
+    "caption_fade_detection": "true",  # measure how the source caption really fades during a transition and follow it; off = the fixed down/hold/up thirds
     "caption_detection_samples": "3",  # majority-voted interior frames; local segment analysis is normally well under one second
     "delogo_width_pad": "2",   # small antialiasing margin beyond the dynamically measured source-label proxy
     "delogo_height_pad": "2",
@@ -185,7 +186,7 @@ CONFIG_CHOICES = {
 BOOLEAN_CONFIG_KEYS = {
     "interpolate", "smooth_slow_motion", "auto_sync", "auto_sync_background", "trim_end_transition",
     "trim_mid_transitions", "show_source_lang_label", "fade_in_chapter_open", "mpv_show_osc",
-    "caption_detection", "rife_scene_detection", "rife_cadence_detection",
+    "caption_detection", "caption_fade_detection", "rife_scene_detection", "rife_cadence_detection",
 }
 
 def validate_config_value(key, value):
@@ -264,6 +265,7 @@ CONFIG_HELP = {
     "overlay_source_label_alpha": "Source-SL label opacity (0-1), when show_source_lang_label is true",
     "caption_detection": "Measure the source caption from sampled video pixels before falling back to proxy-font sizing",
     "caption_detection_samples": "Interior frames sampled for caption measurement (1-9; default 3)",
+    "caption_fade_detection": "Measure how the source caption fades in each transition and make the new reference follow it (local sources; falls back to the fixed fade)",
     "delogo_width_pad": "Extra px of delogo box width beyond the auto-measured source caption",
     "delogo_height_pad": "Extra px of delogo box height beyond the auto-measured source caption",
     "delogo_mask_grow": "delogo_engine=mask: px to widen the learned letter shape by (0-8; default 2)",
@@ -1335,11 +1337,28 @@ def remap_fade_outs(fade_outs, timeline_segments):
     remaps the per-verse drawtext windows - so the alpha-fade dip fires at
     the right instant in the timeline actually written to disk, not the
     pre-retime/pre-drop one it was computed against."""
-    return [
-        (out_start, out_end, is_final)
-        for fade_start, fade_end, is_final in (fade_outs or [])
-        for out_start, out_end in remap_through_timeline(fade_start, fade_end, timeline_segments)
-    ]
+    remapped = []
+    for fade in (fade_outs or []):
+        fade_start, fade_end, is_final = fade[:3]
+        curve = fade[3] if len(fade) > 3 else None
+        for out_start, out_end in remap_through_timeline(fade_start, fade_end, timeline_segments):
+            points = []
+            for when, visible in (curve or []):
+                mapped = remap_point(when, timeline_segments)
+                if mapped is not None and out_start - 1e-6 <= mapped <= out_end + 1e-6:
+                    points.append((mapped, visible))
+            remapped.append((out_start, out_end, is_final, points) if len(points) >= 2 else (out_start, out_end, is_final))
+    return remapped
+
+def remap_point(when, timeline_segments):
+    """One source-relative instant in the output timeline, or None when it
+    falls in a dropped segment - see remap_through_timeline."""
+    output_cursor = 0.0
+    for segment_start, segment_end, scale in timeline_segments:
+        if segment_start - 1e-6 <= when <= segment_end + 1e-6:
+            return output_cursor + (min(max(when, segment_start), segment_end) - segment_start) * scale
+        output_cursor += (segment_end - segment_start) * scale
+    return None
 
 def add_verse_chapters(output_file, chapters_meta, verses, start_time, end_time, book_name, chapter, timeline_segments, head_extended=False):
     """Attach seekable MP4 chapters from JW's verse markers without re-encoding."""
@@ -1560,7 +1579,18 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
         # clip just ends into JW's copyright endscreen - so that one stays a
         # plain one-way fade-out.
         expr = str(base)
-        for fade_start, fade_end, is_final in reversed(fade_outs or []):
+        for fade in reversed(fade_outs or []):
+            fade_start, fade_end, is_final = fade[:3]
+            curve = fade[3] if len(fade) > 3 else None
+            if curve:
+                # Measured from the source caption (measure_caption_fades):
+                # follow its real fade instead of the fixed thirds below.
+                inner = curve_alpha_expr(curve, base)
+                if is_final:
+                    expr = f"if(lt(t\\,{fade_start:.3f})\\,{expr}\\,if(lt(t\\,{fade_end:.3f})\\,{inner}\\,0))"
+                else:
+                    expr = f"if(between(t\\,{fade_start:.3f}\\,{fade_end:.3f})\\,{inner}\\,{expr})"
+                continue
             if is_final:
                 # Unlike the mid-transition dip below, this must resolve to a
                 # hard 0 once t passes fade_end, not fall through to `expr`
@@ -2319,6 +2349,103 @@ def caption_mask_for(source, start_time, end_time, detected_box, lang, config):
     if mask is None:
         print(COLOR.yellow("(could not learn the source caption's letter shape; using the normal delogo blur)"))
     return mask
+
+FADE_SAMPLE_FPS = 15  # frames per second read while measuring a caption fade
+FADE_CURVE_TOLERANCE = 0.04  # visibility error allowed when thinning the measured curve
+
+def curve_alpha_expr(points, base):
+    """ffmpeg expression: `base` times the visibility measured at `points`
+    ((time, 0..1) pairs, time-ordered), straight lines between them, held
+    flat before the first and after the last."""
+    def number(value):
+        return f"{value:.3f}"
+    (first_t, first_v), (last_t, last_v) = points[0], points[-1]
+    expr = number(last_v)
+    for (t0, v0), (t1, v1) in reversed(list(zip(points, points[1:]))):
+        span = max(t1 - t0, 1e-3)
+        line = f"({number(v0)}+({number(v1 - v0)})*(t-{number(t0)})/{number(span)})"
+        expr = f"if(lt(t\\,{number(t1)})\\,{line}\\,{expr})"
+    expr = f"if(lt(t\\,{number(first_t)})\\,{number(first_v)}\\,{expr})"
+    return f"{base}*{expr}"
+
+def _thin_curve(points, tolerance=FADE_CURVE_TOLERANCE):
+    """Ramer-Douglas-Peucker: keep the corners of a measured fade, drop the
+    points a straight line already explains, so the alpha expression stays
+    short."""
+    if len(points) <= 2:
+        return list(points)
+    (t0, v0), (t1, v1) = points[0], points[-1]
+    worst, worst_index = 0.0, 0
+    for index in range(1, len(points) - 1):
+        t, v = points[index]
+        expected = v0 + (v1 - v0) * ((t - t0) / (t1 - t0) if t1 > t0 else 0)
+        if abs(v - expected) > worst:
+            worst, worst_index = abs(v - expected), index
+    if worst <= tolerance:
+        return [points[0], points[-1]]
+    return _thin_curve(points[:worst_index + 1], tolerance)[:-1] + _thin_curve(points[worst_index:], tolerance)
+
+def _gray_crops(source, start, duration, crop, fps=FADE_SAMPLE_FPS):
+    """Grey crops of `source` from `start` for `duration` seconds, `fps` a second."""
+    left, top, width, height = crop
+    cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{max(0.0, start):.3f}", "-i", str(source), "-t", f"{max(duration, 1 / fps):.3f}", "-vf", f"fps={fps},crop={width}:{height}:{left}:{top},format=gray", "-f", "rawvideo", "pipe:1"]
+    try:
+        raw = subprocess.run(cmd, check=True, capture_output=True, timeout=30).stdout
+    except Exception:
+        return []
+    size = width * height
+    return [raw[index:index + size] for index in range(0, len(raw) - size + 1, size)]
+
+def _caption_contrast(frame, letters, backdrop):
+    """How much brighter the letter pixels are than the backdrop pixels."""
+    letter_mean = sum(frame[index] for index in letters) / len(letters)
+    backdrop_values = sorted(frame[index] for index in backdrop)
+    return letter_mean - backdrop_values[len(backdrop_values) // 2]
+
+def measure_caption_fades(source, window_start, fade_outs, box, config):
+    """Add the source caption's measured visibility to each fade.
+
+    fade_outs are overlay_fade_outs' (start, end, is_final) triples, zeroed
+    to this window; window_start is where the window begins in `source`.
+    A clear frame just before the fade gives the letter pixels and their
+    full contrast against the backdrop; every frame of the fade is then
+    compared with it (the whole picture may fade too, so contrast, not
+    brightness). A fade gets a 4th item, its (time, 0..1) curve, only when
+    the measurement looks right - the caption fully shown at the start and
+    nearly gone somewhere inside; otherwise it keeps the fixed fade.
+    """
+    if not fade_outs or not box or str(config.get("caption_fade_detection", DEFAULT_CONFIG["caption_fade_detection"])).strip().lower() == "false":
+        return fade_outs
+    if str(source).lower().startswith(("http://", "https://")):
+        return fade_outs
+    x, y, w, h = box
+    crop = (max(0, x - 4), max(0, y - 4), w + 8, h + 8)
+    measured = []
+    for fade in fade_outs:
+        fade_start, fade_end, is_final = fade[:3]
+        lead = min(0.3, fade_start)
+        reference = _gray_crops(source, window_start + fade_start - lead, 1 / FADE_SAMPLE_FPS, crop)
+        frames = _gray_crops(source, window_start + fade_start, fade_end - fade_start, crop)
+        if lead < 0.05 or not reference or len(frames) < 3:
+            measured.append(fade)
+            continue
+        letters = [index for index, value in enumerate(reference[0]) if value >= 150]
+        backdrop = [index for index, value in enumerate(reference[0]) if value < 110]
+        full = _caption_contrast(reference[0], letters, backdrop) if len(letters) >= 20 and len(backdrop) >= 20 else 0
+        if full < 40:
+            measured.append(fade)
+            continue
+        raw_values = [min(1.0, max(0.0, _caption_contrast(frame, letters, backdrop) / full)) for frame in frames]
+        # A hand or one odd frame: median of three neighbours.
+        values = [sorted(raw_values[max(0, i - 1):i + 2])[len(raw_values[max(0, i - 1):i + 2]) // 2] for i in range(len(raw_values))]
+        if values[0] < 0.6 or min(values) > 0.2:
+            measured.append(fade)
+            continue
+        points = [(fade_start + index / FADE_SAMPLE_FPS, value) for index, value in enumerate(values) if fade_start + index / FADE_SAMPLE_FPS < fade_end]
+        # Start fully shown (no jump in), end where the clip or next verse expects.
+        points = [(fade_start, 1.0)] + points[1:] + [(fade_end, 0.0 if is_final else 1.0)]
+        measured.append((fade_start, fade_end, is_final, _thin_curve(points)))
+    return measured
 
 def preview_verse(source, start_time, end_time, book_name, chapter, verse_windows, lang, config, use_mpv=False, source_url=None, source_labels=None, fade_outs=None, head_fade=None):
     """Default 'slverse extract' behavior (no --write): play the verse with
@@ -3853,6 +3980,9 @@ def extract_one_lang(lang, book_name, book_num, chapter, verses, args, config, s
         if not getattr(args, "quiet", False):
             print(f"[{lang}] Source cache: {local_path}")
             print(f"[{lang}] Source: {url}")
+        if fade_outs and wants_overlay(lang, config):
+            measured_fades = measure_caption_fades(local_path, local_start, fade_outs, detect_caption_box(local_path, local_start, local_end, config), config)
+            output_fade_outs = remap_fade_outs(measured_fades, chapter_timeline)
         with cache_in_use(cached_artifact) if cached_artifact else contextlib.nullcontext():
             if mode:
                 extract_verse_sections(local_path, out_filename, local_start, local_end, book_name, chapter, output_verse_windows, lang, config, mode, boundaries, speed, source_labels=source_labels, fade_outs=output_fade_outs, metadata_args=metadata_args, head_fade=output_head_fade)
@@ -3888,7 +4018,7 @@ PROVENANCE_SETTING_KEYS = (
     "interpolate", "interpolation_engine", "interpolation_target_fps",
     "rife_scene_detection", "rife_cadence_detection", "smooth_slow_motion",
     "hardware_encoder", "video_codec", "video_crf", "video_preset",
-    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples",
+    "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples", "caption_fade_detection",
     "delogo_width_pad", "delogo_height_pad", "delogo_mask_grow", "default_target_lang", "sign_lang_ref_language",
     "show_source_lang_label", "fade_in_chapter_open", "overlay_x", "overlay_y", "overlay_fontsize", "overlay_alpha",
     "overlay_source_label_alpha", "font_family", "font_weight_main", "font_weight_estimator",
