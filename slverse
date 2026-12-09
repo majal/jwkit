@@ -115,7 +115,7 @@ DEFAULT_CONFIG = {
     "rife_scene_detection": "false",  # verse clips are continuous; standalone ffrife defaults this on for arbitrary videos
     "rife_cadence_detection": "false",  # verse clips are live action, not animation drawn on twos; standalone ffrife defaults this on
     "smooth_slow_motion": "true",  # synthesize extra frames in --slow sections even when whole-clip interpolation is off
-    "delogo_engine": "blur",  # blur, auto, inpaint; optional inpainting is delegated to ffinpaint
+    "delogo_engine": "blur",  # blur, mask, auto, inpaint; mask removes only the caption's letters; optional inpainting is delegated to ffinpaint
     "delogo_inpaint_fallback": "blur",  # blur or error when auto/inpaint has no configured backend
     "languages": "ASL,FSL,BVL,INI,SPE",
     "sync_workers": "4",
@@ -144,6 +144,7 @@ DEFAULT_CONFIG = {
     "caption_detection_samples": "3",  # majority-voted interior frames; local segment analysis is normally well under one second
     "delogo_width_pad": "2",   # small antialiasing margin beyond the dynamically measured source-label proxy
     "delogo_height_pad": "2",
+    "delogo_mask_grow": "2",  # delogo_engine=mask: px the learned letter shape is widened by, to cover antialiased edges and outlines
     "default_target_lang": "FSL",  # requesting this SL skips delogo/drawtext entirely - its own burned-in caption is already correct
     "trim_end_transition": "true",  # exclude JW's own trailing fade-out/copyright-endscreen transition (endTransitionDuration in the verse marker metadata - confirmed empirically to cover exactly the fade-to-black + JW.org copyright card after a chapter's/paragraph's last verse) from the very end of the extracted window - the right default for a cut that ends there. false (or --keep-end-transition for one run) restores the old behavior of extracting through the full marker duration, transition included. Only ever touches the LAST selected verse - see trim_mid_transitions for transitions in the middle of a multi-verse range.
     "trim_mid_transitions": "false",  # a verse range spanning multiple paragraphs plays through any mid-range paragraph transition untouched by default (it's one continuous scene, not something to cut) - set true (or --trim-mid-transitions for one run) to also cut those out, jump-cutting straight from one paragraph's last kept frame to the next paragraph's first. Never touches the range's own trailing transition - that's trim_end_transition's job. Not supported together with --slow/--fast; that combination keeps mid-range transitions.
@@ -173,7 +174,7 @@ CONFIG_CHOICES = {
     "hardware_encoder": ("cpu", "videotoolbox", "nvenc", "qsv"),
     "video_codec": ("h264", "hevc", "av1"),
     "interpolation_engine": ("minterpolate", "rife", "framerate"),
-    "delogo_engine": ("blur", "auto", "inpaint"),
+    "delogo_engine": ("blur", "mask", "auto", "inpaint"),
     "delogo_inpaint_fallback": ("blur", "error"),
     "font_family": ("noto-sans-display", "inter", "google-sans-flex"),
     "extract_mode": ("cache", "onthefly", "segment"),
@@ -201,6 +202,8 @@ def validate_config_value(key, value):
             return f"{key} must be between 0 and 1"
         if key in ("sync_workers", "extract_workers", "preview_max_parallel", "download_max_attempts", "caption_detection_samples") and int(value) < 1:
             return f"{key} must be at least 1"
+        if key == "delogo_mask_grow" and not 0 <= int(value) <= 8:
+            return f"{key} must be between 0 and 8"
         if key == "caption_detection_samples" and int(value) > 9:
             return f"{key} must be at most 9"
         if key in ("interpolation_target_fps", "auto_sync_interval_hours", "download_retry_backoff", "min_transition_duration", "verse_end_search") and float(value) < 0:
@@ -232,7 +235,7 @@ CONFIG_HELP = {
     "rife_scene_detection": "Detect hard cuts before RIFE (off by default for continuous verse clips)",
     "rife_cadence_detection": "Detect animation-style repeat cadence before RIFE (off by default; verse clips are live action)",
     "smooth_slow_motion": "Synthesize extra frames in --slow sections even when whole-clip interpolation is off",
-    "delogo_engine": "blur (default), auto (detect occlusion), or inpaint (requires the optional ffinpaint backend)",
+    "delogo_engine": "blur (default), mask (remove only the caption's letters), auto (detect occlusion), or inpaint (requires the optional ffinpaint backend)",
     "delogo_inpaint_fallback": "blur (default) or error if the optional inpainting backend is unavailable",
     "languages": "Default language list for 'all' and for 'sync'/'langs'",
     "sync_workers": "Parallel workers for 'sync all'",
@@ -261,6 +264,7 @@ CONFIG_HELP = {
     "caption_detection_samples": "Interior frames sampled for caption measurement (1-9; default 3)",
     "delogo_width_pad": "Extra px of delogo box width beyond the auto-measured source caption",
     "delogo_height_pad": "Extra px of delogo box height beyond the auto-measured source caption",
+    "delogo_mask_grow": "delogo_engine=mask: px to widen the learned letter shape by (0-8; default 2)",
     "default_target_lang": "Requesting this SL skips the overlay entirely - its own caption is already correct",
     "trim_end_transition": "Exclude JW's trailing fade-out/copyright-endscreen transition from extracted verses",
     "trim_mid_transitions": "Also cut mid-range paragraph transitions inside a multi-verse range (off by default - continuous play)",
@@ -1451,7 +1455,7 @@ def wants_overlay(lang, config):
 # can open on up to the whole intro; the ramp is capped so it stays a fade.
 CHAPTER_OPEN_FADE_SECONDS = 1.5
 
-def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None):
+def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box, source_labels=None, fade_outs=None, detected_caption_box=None, head_fade=None, caption_mask=None):
     """delogo (blur out the source video's own burned-in reference caption)
     + one drawtext per entry in `verse_windows` (each gated to its own
     `enable='between(t,...)'` span, so a multi-verse clip's reference
@@ -1497,6 +1501,12 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
     and the SL label then ramp up from nothing over that many seconds instead
     of showing at full opacity over the intro's fade-in from black. Later
     verse windows are untouched.
+
+    caption_mask (delogo_engine=mask) is a PGM file from detect_caption_mask:
+    the source caption's own letter shape. When given, removelogo clears just
+    those pixels instead of delogo blurring the whole box, so the backdrop and
+    a signer's hand beside the letters stay sharp. Preview (show_box) keeps the
+    visible delogo box.
     """
     if not wants_overlay(lang, config):
         return None
@@ -1604,7 +1614,9 @@ def build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_b
 
     if not skip_reference:
         show = 1 if show_box else 0
-        if detected_caption_box:
+        if caption_mask and not show_box:
+            delogo = f"removelogo=f='{Path(caption_mask).as_posix()}'"
+        elif detected_caption_box:
             delogo = f"delogo=x={source_x - width_pad}:y={source_y - height_pad}:w={w + width_pad * 2}:h={h + height_pad * 2}:show={show}"
         else:
             # ESTIMATOR_MARGIN compensates for `w`/`h` here being a proxy-font
@@ -2159,6 +2171,153 @@ def detect_caption_box(source, start_time, end_time, config, samples=None):
     agreeing = [box for box in boxes if all(abs(box[axis] - medians[axis]) <= (6 if axis < 2 else 10) for axis in range(4))]
     return medians if len(agreeing) >= required else None
 
+CAPTION_MASK_MARGIN_X = 24  # px searched beside the detected box: a later verse's number can run wider than the sampled one
+CAPTION_MASK_MARGIN_Y = 8
+CAPTION_MASK_STEP = 0.5  # seconds between mask samples
+CAPTION_MASK_MAX_SAMPLES = 40
+
+def _glyph_pixels(raw, width, height):
+    """1 for every near-white, low-chroma pixel of an RGB24 crop (the same
+    test _caption_box_from_rgb uses), else 0. None if the crop is short."""
+    if len(raw) != width * height * 3:
+        return None
+    out = bytearray(width * height)
+    for pixel in range(width * height):
+        r, g, b = raw[pixel * 3:pixel * 3 + 3]
+        high = max(r, g, b)
+        out[pixel] = 1 if high >= 150 and high - min(r, g, b) <= 35 else 0
+    return out
+
+def _steady_glyph_mask(frames, size):
+    """Pixels that look like caption glyphs in two samples in a row. A
+    caption letter stays put for its whole verse; a passing hand, a fade or
+    one odd frame does not. Every verse in the range adds its own letters,
+    so "16:11" and "16:12" both end up in the mask."""
+    mask = bytearray(size)
+    for previous, current in zip(frames, frames[1:]):
+        if previous is None or current is None:
+            continue
+        for index in range(size):
+            if previous[index] and current[index]:
+                mask[index] = 1
+    return mask
+
+def _grow_mask(mask, width, height, radius):
+    """Widen the mask by `radius` px in every direction (square), to cover
+    the letters' antialiased edges and any dark outline round them."""
+    if radius <= 0:
+        return bytearray(mask)
+    across = bytearray(width * height)
+    for y in range(height):
+        row = y * width
+        for x in range(width):
+            if mask[row + x]:
+                for xx in range(max(0, x - radius), min(width, x + radius + 1)):
+                    across[row + xx] = 1
+    grown = bytearray(width * height)
+    for x in range(width):
+        for y in range(height):
+            if across[y * width + x]:
+                for yy in range(max(0, y - radius), min(height, y + radius + 1)):
+                    grown[yy * width + x] = 1
+    return grown
+
+def write_pgm_mask(path, frame_size, region, mask):
+    """Write a full-frame grey PGM (255 = remove) for ffmpeg's removelogo."""
+    frame_width, frame_height = frame_size
+    left, top, width, height = region
+    data = bytearray(frame_width * frame_height)
+    for y in range(height):
+        frame_y = top + y
+        if not 0 <= frame_y < frame_height:
+            continue
+        for x in range(width):
+            frame_x = left + x
+            if 0 <= frame_x < frame_width and mask[y * width + x]:
+                data[frame_y * frame_width + frame_x] = 255
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".part")
+    partial.write_bytes(b"P5\n%d %d\n255\n" % (frame_width, frame_height) + bytes(data))
+    os.replace(partial, path)
+    return path
+
+def probe_video_size(source):
+    """(width, height) of the first video stream, or None."""
+    cmd = [FFPROBE_BIN, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0:s=x", str(source)]
+    try:
+        line = subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=15).stdout.strip().splitlines()[0]
+        width, height = (int(part) for part in line.split("x")[:2])
+    except Exception:
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+def detect_caption_mask(source, start_time, end_time, box, config):
+    """Learn the source caption's letter shape for delogo_engine=mask.
+
+    Samples small crops round the detected caption box every
+    CAPTION_MASK_STEP seconds, keeps the pixels that are glyph-like in two
+    samples in a row (_steady_glyph_mask), widens them by delogo_mask_grow,
+    and writes a full-frame PGM for removelogo. Returns its path, or None
+    (local sources only, and only when the shape looks like a caption) so
+    the caller keeps the normal delogo box. Masks are kept in the temp
+    folder, keyed by source file, time range, box and grow.
+    """
+    if not box or end_time <= start_time or str(source).lower().startswith(("http://", "https://")):
+        return None
+    frame_size = probe_video_size(source)
+    if not frame_size:
+        return None
+    frame_width, frame_height = frame_size
+    x, y, w, h = box
+    left, top = max(0, x - CAPTION_MASK_MARGIN_X), max(0, y - CAPTION_MASK_MARGIN_Y)
+    right, bottom = min(frame_width, x + w + CAPTION_MASK_MARGIN_X), min(frame_height, y + h + CAPTION_MASK_MARGIN_Y)
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    grow = int(config.get("delogo_mask_grow", DEFAULT_CONFIG["delogo_mask_grow"]))
+
+    try:
+        stat = os.stat(source)
+    except OSError:
+        return None
+    key = hashlib.sha1(f"v1|{Path(source).resolve()}|{stat.st_size}|{stat.st_mtime_ns}|{start_time:.3f}|{end_time:.3f}|{box}|{grow}".encode()).hexdigest()[:20]
+    mask_path = Path(tempfile.gettempdir()) / "slverse-masks" / f"{key}.pgm"
+    if mask_path.exists():
+        return mask_path
+
+    edge = min(0.15, (end_time - start_time) / 4)
+    first, last = start_time + edge, end_time - edge
+    count = max(3, min(CAPTION_MASK_MAX_SAMPLES, int((last - first) / CAPTION_MASK_STEP) + 1))
+    times = [first + (last - first) * index / (count - 1) for index in range(count)]
+
+    def sample(timestamp):
+        cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-ss", f"{timestamp:.3f}", "-i", str(source), "-frames:v", "1", "-vf", f"crop={width}:{height}:{left}:{top},format=rgb24", "-f", "rawvideo", "pipe:1"]
+        try:
+            raw = subprocess.run(cmd, check=True, capture_output=True, timeout=15).stdout
+        except Exception:
+            return None
+        return _glyph_pixels(raw, width, height)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, count)) as pool:
+        frames = list(pool.map(sample, times))
+    mask = _steady_glyph_mask(frames, width * height)
+    letters = sum(mask)
+    # Letters fill part of their box, never none of it and never all of it.
+    if letters < max(20, w * h * 0.03) or letters > w * h * 0.8:
+        return None
+    return write_pgm_mask(mask_path, frame_size, (left, top, width, height), _grow_mask(mask, width, height, grow))
+
+def caption_mask_for(source, start_time, end_time, detected_box, lang, config):
+    """The letter-shape mask when delogo_engine=mask, else None. Says so when
+    it has to fall back to the normal delogo blur."""
+    if str(config.get("delogo_engine", "blur")).lower() != "mask" or not wants_overlay(lang, config):
+        return None
+    mask = detect_caption_mask(source, start_time, end_time, detected_box, config) if detected_box else None
+    if mask is None:
+        print(COLOR.yellow("(could not learn the source caption's letter shape; using the normal delogo blur)"))
+    return mask
+
 def preview_verse(source, start_time, end_time, book_name, chapter, verse_windows, lang, config, use_mpv=False, source_url=None, source_labels=None, fade_outs=None, head_fade=None):
     """Default 'slverse extract' behavior (no --write): play the verse with
     its overlay applied live - including a visible box where delogo would
@@ -2214,16 +2373,21 @@ def delogo_box_from_filter(overlay):
     match = re.search(r"delogo=x=(\d+):y=(\d+):w=(\d+):h=(\d+)", overlay)
     return tuple(map(int, match.groups())) if match else None
 
+def _is_caption_removal(part):
+    """True for the filter that clears the source caption: delogo (box blur)
+    or removelogo (delogo_engine=mask's letter shape)."""
+    return part.startswith(("delogo=", "removelogo="))
+
 def without_delogo(overlay):
     """Keep drawtext filters after an inpainting backend removed the caption."""
-    return ",".join(part for part in (overlay or "").split(",") if not part.startswith("delogo=")) or None
+    return ",".join(part for part in (overlay or "").split(",") if not _is_caption_removal(part)) or None
 
 def delogo_only(overlay):
     """Just the delogo part of the overlay. delogo has no clock, so it can run
     on the source frames before RIFE: RIFE then never synthesises frames from
     the source caption, and nothing is left to smear past the box. The
     time-based drawtext/fade filters stay in output_vf (after RIFE)."""
-    return ",".join(part for part in (overlay or "").split(",") if part.startswith("delogo=")) or None
+    return ",".join(part for part in (overlay or "").split(",") if _is_caption_removal(part)) or None
 
 def detect_delogo_occlusion(source, box, start_time, end_time, samples=5):
     """Cheap foreground test for the flat-background SL caption region.
@@ -2311,7 +2475,8 @@ def extract_verse(source, output_file, start_time, end_time, book_name, chapter,
     with the rife engine here - ffrife owns its own PNG extraction and
     doesn't know about kept_segments."""
     detected_box = detect_caption_box(source, start_time, end_time, config) if wants_overlay(lang, config) else None
-    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade)
+    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config)
+    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask)
     engine = effective_interpolation_engine(config)
     duration = end_time - start_time
     segments = kept_segments or [(0.0, duration)]
@@ -2666,7 +2831,8 @@ def extract_verse_sections(source, output_file, start_time, end_time, book_name,
     real paragraph boundary inside a --slow/--fast range still fades the
     overlay instead of hard-cutting it."""
     detected_box = detect_caption_box(source, start_time, end_time, config)
-    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade)
+    caption_mask = caption_mask_for(source, start_time, end_time, detected_box, lang, config)
+    overlay = build_overlay_filter(lang, book_name, chapter, verse_windows, config, show_box=False, source_labels=source_labels, fade_outs=fade_outs, detected_caption_box=detected_box, head_fade=head_fade, caption_mask=caption_mask)
     engine = effective_interpolation_engine(config)
     smooth_slow = str(config.get("smooth_slow_motion", "true")).lower() in ("true", "1", "yes", "on")
     slow_engine = config.get("interpolation_engine", DEFAULT_CONFIG["interpolation_engine"]) if smooth_slow else engine
@@ -3703,7 +3869,7 @@ PROVENANCE_SETTING_KEYS = (
     "rife_scene_detection", "rife_cadence_detection", "smooth_slow_motion",
     "hardware_encoder", "video_codec", "video_crf", "video_preset",
     "delogo_engine", "delogo_inpaint_fallback", "caption_detection", "caption_detection_samples",
-    "delogo_width_pad", "delogo_height_pad", "default_target_lang", "sign_lang_ref_language",
+    "delogo_width_pad", "delogo_height_pad", "delogo_mask_grow", "default_target_lang", "sign_lang_ref_language",
     "show_source_lang_label", "fade_in_chapter_open", "overlay_x", "overlay_y", "overlay_fontsize", "overlay_alpha",
     "overlay_source_label_alpha", "font_family", "font_weight_main", "font_weight_estimator",
     "api_language", "trim_end_transition", "trim_mid_transitions", "min_transition_duration",

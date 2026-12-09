@@ -3402,3 +3402,94 @@ class SlverseProvenanceTest(unittest.TestCase):
         self.assertIn("SOURCE UPDATED  b.mp4", out.getvalue())
         self.assertIn("current  a.mp4", out.getvalue())
         self.assertIn("1 of 2 clip(s) need a rebuild", out.getvalue())
+
+
+class SlverseCaptionMaskTest(unittest.TestCase):
+    """delogo_engine=mask: learn the source caption's letter shape and remove
+    only those pixels (removelogo) instead of blurring the whole box."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.slverse = load_script_module("slverse")
+
+    def setUp(self) -> None:
+        self.slverse.resolve_font_paths = lambda config: (None, None)
+        self.slverse.measure_text_size = lambda text, font_path, fontsize: (100, 30)
+
+    def config(self, **overrides):
+        cfg = dict(self.slverse.DEFAULT_CONFIG)
+        cfg.update(overrides)
+        return cfg
+
+    def test_mask_is_a_valid_engine_and_grow_is_bounded(self) -> None:
+        self.assertIsNone(self.slverse.validate_config_value("delogo_engine", "mask"))
+        self.assertIsNone(self.slverse.validate_config_value("delogo_mask_grow", "0"))
+        self.assertIsNotNone(self.slverse.validate_config_value("delogo_mask_grow", "9"))
+        self.assertIn("delogo_mask_grow", self.slverse.PROVENANCE_SETTING_KEYS)
+
+    def test_glyph_pixels_keep_near_white_only(self) -> None:
+        raw = bytes([255, 255, 255, 72, 72, 72, 255, 160, 120, 150, 150, 150])
+        self.assertEqual(list(self.slverse._glyph_pixels(raw, 4, 1)), [1, 0, 0, 1])
+        self.assertIsNone(self.slverse._glyph_pixels(raw[:-1], 4, 1))
+
+    def test_steady_mask_needs_two_samples_in_a_row(self) -> None:
+        letter, hand_flash = bytearray([1, 0, 0]), bytearray([0, 1, 0])
+        frames = [letter, letter, hand_flash, bytearray(3), None, bytearray([0, 0, 1]), bytearray([0, 0, 1])]
+        # pixel 0: a letter (two in a row); pixel 1: one odd frame; pixel 2: the next verse's letter
+        self.assertEqual(list(self.slverse._steady_glyph_mask(frames, 3)), [1, 0, 1])
+
+    def test_grow_mask_widens_in_every_direction_within_bounds(self) -> None:
+        mask = bytearray(25)
+        mask[12] = 1  # centre of 5x5
+        grown = self.slverse._grow_mask(mask, 5, 5, 1)
+        self.assertEqual(sum(grown), 9)
+        self.assertEqual(sum(self.slverse._grow_mask(mask, 5, 5, 0)), 1)
+        corner = bytearray(25)
+        corner[0] = 1
+        self.assertEqual(sum(self.slverse._grow_mask(corner, 5, 5, 2)), 9)
+
+    def test_write_pgm_mask_places_region_in_full_frame(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.slverse.write_pgm_mask(Path(tmp) / "m.pgm", (4, 3), (1, 1, 2, 1), bytearray([1, 0]))
+            data = path.read_bytes()
+        self.assertTrue(data.startswith(b"P5\n4 3\n255\n"))
+        pixels = data[len(b"P5\n4 3\n255\n"):]
+        self.assertEqual(len(pixels), 12)
+        self.assertEqual([i for i, v in enumerate(pixels) if v], [5])
+        self.assertEqual(pixels[5], 255)
+
+    def test_overlay_uses_removelogo_when_a_mask_is_given(self) -> None:
+        result = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 1.0)], self.config(default_target_lang="FSL"), show_box=False, detected_caption_box=(100, 57, 214, 24), caption_mask="/tmp/m.pgm")
+        self.assertIn("removelogo=f='/tmp/m.pgm'", result)
+        self.assertNotIn("delogo=", result.replace("removelogo=", ""))
+        self.assertEqual(self.slverse.delogo_only(result), "removelogo=f='/tmp/m.pgm'")
+        self.assertNotIn("removelogo", self.slverse.without_delogo(result))
+        self.assertIsNone(self.slverse.delogo_box_from_filter(result))
+
+    def test_preview_keeps_the_visible_box(self) -> None:
+        result = self.slverse.build_overlay_filter("BVL", "Psalm", 16, [("11", 0.0, 1.0)], self.config(default_target_lang="FSL"), show_box=True, detected_caption_box=(100, 57, 214, 24), caption_mask="/tmp/m.pgm")
+        self.assertIn("delogo=", result)
+        self.assertIn(":show=1", result)
+        self.assertNotIn("removelogo", result)
+
+    def test_caption_mask_for_only_runs_for_mask_engine(self) -> None:
+        calls = []
+        self.slverse.detect_caption_mask = lambda *args: calls.append(args) or Path("/tmp/m.pgm")
+        try:
+            cfg = self.config(default_target_lang="FSL")
+            self.assertIsNone(self.slverse.caption_mask_for("a.mp4", 0, 1, (1, 2, 3, 4), "BVL", cfg))
+            self.assertEqual(calls, [])
+            cfg["delogo_engine"] = "mask"
+            self.assertEqual(self.slverse.caption_mask_for("a.mp4", 0, 1, (1, 2, 3, 4), "BVL", cfg), Path("/tmp/m.pgm"))
+            with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertIsNone(self.slverse.caption_mask_for("a.mp4", 0, 1, None, "BVL", cfg))
+            self.assertIn("normal delogo blur", out.getvalue())
+        finally:
+            self.slverse = load_script_module("slverse")
+            type(self).slverse = self.slverse
+
+    def test_detect_caption_mask_skips_remote_and_missing_box(self) -> None:
+        cfg = self.config()
+        self.assertIsNone(self.slverse.detect_caption_mask("https://example/v.mp4", 0, 5, (1, 2, 3, 4), cfg))
+        self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 0, 5, None, cfg))
+        self.assertIsNone(self.slverse.detect_caption_mask("a.mp4", 5, 5, (1, 2, 3, 4), cfg))
